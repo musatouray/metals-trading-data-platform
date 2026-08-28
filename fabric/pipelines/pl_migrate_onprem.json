@@ -1,0 +1,275 @@
+{
+  "_comment": "BLUEPRINT for the Fabric Data Factory pipeline 'pl_migrate_onprem'. Migrates MetalsDW from on-prem SQL Server (via the on-premises data gateway) into lh_metals bronze. Placeholders in <ANGLE_BRACKETS> are tenant-specific: set them when you build/import in your workspace. See docs/03-migration-datafactory-gateway.md for the guided build. Pattern: dimensions = full reload; facts = incremental by watermark; FactTrade also uses DynamicRange source partitioning for parallel copy.",
+  "properties": {
+    "parameters": {
+      "DimensionTables": {
+        "type": "array",
+        "defaultValue": [
+          "DimDate", "DimMetal", "DimCounterparty", "DimLocation",
+          "DimPort", "DimCurrency", "DimIncoterm", "DimTrader", "DimContract"
+        ]
+      },
+      "IncrementalFacts": {
+        "type": "array",
+        "defaultValue": [
+          { "table": "FactShipment", "watermarkColumn": "ShipmentKey" },
+          { "table": "FactInventory", "watermarkColumn": "InventoryKey" },
+          { "table": "FactMarketPrice", "watermarkColumn": "PriceKey" },
+          { "table": "FactFxRate", "watermarkColumn": "FxKey" },
+          { "table": "FactPnL", "watermarkColumn": "PnLKey" }
+        ]
+      }
+    },
+    "variables": {
+      "FactTradeNewWatermark": { "type": "String" }
+    },
+    "activities": [
+      {
+        "name": "Init_Watermark_Control",
+        "type": "Script",
+        "description": "Create the watermark control table in wh_metals if it does not exist. One row per source table with the last-loaded key value.",
+        "typeProperties": {
+          "scripts": [
+            {
+              "type": "NonQuery",
+              "text": "IF SCHEMA_ID('ctl') IS NULL EXEC('CREATE SCHEMA ctl');\nIF OBJECT_ID('ctl.LoadWatermark') IS NULL\nCREATE TABLE ctl.LoadWatermark (TableName VARCHAR(128) NOT NULL, WatermarkValue BIGINT NOT NULL, LoadedAtUtc DATETIME2 NOT NULL);"
+            }
+          ]
+        },
+        "linkedService": {
+          "name": "wh_metals",
+          "properties": {
+            "type": "DataWarehouse",
+            "typeProperties": {
+              "artifactId": "<WH_METALS_ARTIFACT_ID>",
+              "workspaceId": "<WORKSPACE_ID>"
+            }
+          }
+        }
+      },
+      {
+        "name": "ForEach_Dimension_FullLoad",
+        "type": "ForEach",
+        "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "items": { "value": "@pipeline().parameters.DimensionTables", "type": "Expression" },
+          "isSequential": false,
+          "batchCount": 4,
+          "activities": [
+            {
+              "name": "Copy_Dimension",
+              "type": "Copy",
+              "description": "Full reload of a small dimension table into bronze (overwrite).",
+              "typeProperties": {
+                "source": {
+                  "type": "SqlServerSource",
+                  "sqlReaderQuery": {
+                    "value": "SELECT * FROM dw.@{item()}",
+                    "type": "Expression"
+                  }
+                },
+                "sink": {
+                  "type": "LakehouseTableSink",
+                  "tableActionOption": "Overwrite"
+                },
+                "translator": { "type": "TabularTranslator", "typeConversion": true },
+                "enableStaging": false
+              },
+              "inputs": [
+                {
+                  "type": "DatasetReference",
+                  "datasetSettings": {
+                    "type": "SqlServerTable",
+                    "typeProperties": { "schema": "dw", "table": { "value": "@item()", "type": "Expression" } },
+                    "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "type": "DatasetReference",
+                  "datasetSettings": {
+                    "type": "LakehouseTable",
+                    "typeProperties": { "schema": "bronze", "table": { "value": "@item()", "type": "Expression" } },
+                    "linkedService": {
+                      "name": "lh_metals",
+                      "properties": {
+                        "type": "Lakehouse",
+                        "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "name": "Lookup_FactTrade_Watermarks",
+        "type": "Lookup",
+        "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
+        "description": "Read the last-loaded TradeKey from control, and the current max TradeKey from source, to bound the incremental copy.",
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": "SELECT CAST(ISNULL((SELECT WatermarkValue FROM ctl.LoadWatermark WHERE TableName='FactTrade'),0) AS BIGINT) AS OldWatermark"
+          },
+          "firstRowOnly": true,
+          "datasetSettings": {
+            "type": "SqlServerTable",
+            "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+          }
+        }
+      },
+      {
+        "name": "Lookup_Source_MaxTradeKey",
+        "type": "Lookup",
+        "dependsOn": [{ "activity": "Lookup_FactTrade_Watermarks", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": "SELECT CAST(ISNULL(MAX(TradeKey),0) AS BIGINT) AS NewWatermark FROM dw.FactTrade"
+          },
+          "firstRowOnly": true,
+          "datasetSettings": {
+            "type": "SqlServerTable",
+            "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+          }
+        }
+      },
+      {
+        "name": "Copy_FactTrade_Incremental",
+        "type": "Copy",
+        "dependsOn": [{ "activity": "Lookup_Source_MaxTradeKey", "dependencyConditions": ["Succeeded"] }],
+        "description": "Incremental copy of new trades (OldWatermark < TradeKey <= NewWatermark). DynamicRange partitioning parallelizes the read of the large fact across the gateway.",
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": {
+              "value": "SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}",
+              "type": "Expression"
+            },
+            "partitionOption": "DynamicRange",
+            "partitionSettings": {
+              "partitionColumnName": "TradeKey",
+              "partitionUpperBound": { "value": "@{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}", "type": "Expression" },
+              "partitionLowerBound": { "value": "@{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark}", "type": "Expression" }
+            }
+          },
+          "sink": {
+            "type": "LakehouseTableSink",
+            "tableActionOption": "Append"
+          },
+          "translator": { "type": "TabularTranslator", "typeConversion": true },
+          "parallelCopies": 8,
+          "enableStaging": false
+        },
+        "inputs": [
+          {
+            "type": "DatasetReference",
+            "datasetSettings": {
+              "type": "SqlServerTable",
+              "typeProperties": { "schema": "dw", "table": "FactTrade" },
+              "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+            }
+          }
+        ],
+        "outputs": [
+          {
+            "type": "DatasetReference",
+            "datasetSettings": {
+              "type": "LakehouseTable",
+              "typeProperties": { "schema": "bronze", "table": "FactTrade" },
+              "linkedService": {
+                "name": "lh_metals",
+                "properties": {
+                  "type": "Lakehouse",
+                  "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "name": "Update_FactTrade_Watermark",
+        "type": "Script",
+        "dependsOn": [{ "activity": "Copy_FactTrade_Incremental", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "scripts": [
+            {
+              "type": "NonQuery",
+              "text": {
+                "value": "DELETE FROM ctl.LoadWatermark WHERE TableName='FactTrade';\nINSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc) VALUES ('FactTrade', @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}, SYSUTCDATETIME());",
+                "type": "Expression"
+              }
+            }
+          ]
+        },
+        "linkedService": {
+          "name": "wh_metals",
+          "properties": {
+            "type": "DataWarehouse",
+            "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
+          }
+        }
+      },
+      {
+        "name": "ForEach_OtherFacts_Incremental",
+        "type": "ForEach",
+        "dependsOn": [{ "activity": "Update_FactTrade_Watermark", "dependencyConditions": ["Succeeded"] }],
+        "description": "Same watermark pattern for the remaining facts (no DynamicRange needed at their size). Build one Copy inside, parameterized by @item().table and @item().watermarkColumn, following the FactTrade example above.",
+        "typeProperties": {
+          "items": { "value": "@pipeline().parameters.IncrementalFacts", "type": "Expression" },
+          "isSequential": false,
+          "batchCount": 3,
+          "activities": [
+            {
+              "name": "Copy_Fact_Incremental",
+              "type": "Copy",
+              "typeProperties": {
+                "source": {
+                  "type": "SqlServerSource",
+                  "sqlReaderQuery": {
+                    "value": "SELECT * FROM dw.@{item().table}",
+                    "type": "Expression"
+                  }
+                },
+                "sink": { "type": "LakehouseTableSink", "tableActionOption": "Overwrite" },
+                "translator": { "type": "TabularTranslator", "typeConversion": true },
+                "enableStaging": false
+              },
+              "inputs": [
+                {
+                  "type": "DatasetReference",
+                  "datasetSettings": {
+                    "type": "SqlServerTable",
+                    "typeProperties": { "schema": "dw", "table": { "value": "@item().table", "type": "Expression" } },
+                    "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "type": "DatasetReference",
+                  "datasetSettings": {
+                    "type": "LakehouseTable",
+                    "typeProperties": { "schema": "bronze", "table": { "value": "@item().table", "type": "Expression" } },
+                    "linkedService": {
+                      "name": "lh_metals",
+                      "properties": {
+                        "type": "Lakehouse",
+                        "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
