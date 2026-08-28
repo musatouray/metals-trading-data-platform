@@ -1,0 +1,6 @@
+# Dataset generator dependencies
+# Install:  pip install -r data/requirements.txt
+numpy>=1.26
+# Faker is only used for the small dimension tables (names/countries); facts are
+# generated with vectorized numpy for speed at 10M+ rows.
+Faker>=25.0

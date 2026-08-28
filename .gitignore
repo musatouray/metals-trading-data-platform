@@ -1,0 +1,28 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Editor / IDE
+.vscode/
+
+# Generated dataset output (large; reproducible via data/generate_metals_warehouse.py)
+out/
+_smoke/
+data/out/
+*.csv
+
+# Word documents (JD, notes, drafts) — keep source docs local, never commit
+*.docx
+*.doc
+*.dotx
+
+# Internal design spec + implementation plan — private planning artifacts, local only.
+# The numbered guides (docs/00-*.md ... docs/12-*.md) ARE published.
+docs/superpowers/

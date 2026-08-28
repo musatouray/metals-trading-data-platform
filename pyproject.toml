@@ -1,0 +1,7 @@
+[project]
+name = "metals-trading-data-platform"
+version = "0.1.0"
+description = "Migrate an on-prem SQL metals-trading warehouse to a Microsoft Fabric Lakehouse with end-to-end analytics."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = []
