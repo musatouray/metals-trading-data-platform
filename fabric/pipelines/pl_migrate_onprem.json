@@ -66,7 +66,13 @@
                   "sqlReaderQuery": {
                     "value": "SELECT * FROM dw.@{item()}",
                     "type": "Expression"
-                  }
+                  },
+                  "additionalColumns": [
+                    { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
+                    { "name": "_source_system", "value": "OnPrem-MetalsDW" },
+                    { "name": "_source_table", "value": { "value": "@item()", "type": "Expression" } },
+                    { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
+                  ]
                 },
                 "sink": {
                   "type": "LakehouseTableSink",
@@ -150,6 +156,12 @@
               "value": "SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}",
               "type": "Expression"
             },
+            "additionalColumns": [
+              { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
+              { "name": "_source_system", "value": "OnPrem-MetalsDW" },
+              { "name": "_source_table", "value": "FactTrade" },
+              { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
+            ],
             "partitionOption": "DynamicRange",
             "partitionSettings": {
               "partitionColumnName": "TradeKey",
@@ -234,7 +246,13 @@
                   "sqlReaderQuery": {
                     "value": "SELECT * FROM dw.@{item().table}",
                     "type": "Expression"
-                  }
+                  },
+                  "additionalColumns": [
+                    { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
+                    { "name": "_source_system", "value": "OnPrem-MetalsDW" },
+                    { "name": "_source_table", "value": { "value": "@item().table", "type": "Expression" } },
+                    { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
+                  ]
                 },
                 "sink": { "type": "LakehouseTableSink", "tableActionOption": "Overwrite" },
                 "translator": { "type": "TabularTranslator", "typeConversion": true },
