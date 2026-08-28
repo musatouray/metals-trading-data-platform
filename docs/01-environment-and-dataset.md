@@ -98,16 +98,25 @@ Reloading is a **drop + reload**, not an append — the surrogate keys are ident
 # 1. Generate the large dataset (tens of minutes, ~2-4 GB)
 uv run --with numpy --with faker python data/generate_metals_warehouse.py --scale large --out ./out
 
-# 2. Drop the database, then reload from scratch (SQLCMD mode / sqlcmd.exe)
+# 2. Drop the database, then reload from scratch — pick ONE method below.
+```
+
+**Method A — PowerShell / cmd terminal** (NOT SSMS). These launch the `sqlcmd.exe` program, so they belong in a terminal window:
+
+```bash
 sqlcmd -S localhost -i data/sql/00_reset_database.sql
 sqlcmd -S localhost -i data/sql/01_create_database.sql
 sqlcmd -S localhost -d MetalsDW -i data/sql/02_create_dimensions.sql
 sqlcmd -S localhost -d MetalsDW -i data/sql/03_create_facts.sql
-sqlcmd -S localhost -d MetalsDW -i data/sql/05_bulk_insert.sql   # DataPath now defaults to ...\out
+sqlcmd -S localhost -d MetalsDW -i data/sql/05_bulk_insert.sql
 sqlcmd -S localhost -d MetalsDW -i data/sql/04_indexes_and_constraints.sql
 ```
 
-The `05` script's `:setvar DataPath` now defaults to `...\out`; if you use SSMS SQLCMD Mode, confirm that line points at your large-dataset folder.
+**Method B — SSMS (no terminal).** Turn on **Query → SQLCMD Mode**, open **`data/sql/run_all.sql`**, and Execute. It `:r`-includes all six scripts in the right order. (Edit the `$(SqlDir)` line if your repo isn't at `C:\dev\metals-trading-data-platform`.)
+
+> **Do not paste the Method A `sqlcmd -S localhost ...` lines into SSMS** — those are shell commands, not T-SQL. In SSMS you'd get `Incorrect syntax near 'S'`. Use `run_all.sql` (Method B) instead.
+
+The `05` script's `:setvar DataPath` now defaults to `...\out`; confirm that line points at your large-dataset folder.
 
 ## Verification checkpoint
 
