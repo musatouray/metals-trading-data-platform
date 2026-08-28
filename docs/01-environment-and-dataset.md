@@ -1,5 +1,6 @@
 # 01 — Environment & Dataset (CORE)
 
+
 ## Objective
 
 Stand up the **legacy source system**: generate a realistic, large physical-metals-trading dataset and bulk-load it into your local SQL Server as database **`MetalsDW`**. By the end you have a legacy warehouse to migrate — exactly what the JD's "SQL-based data warehouse" refers to.
@@ -61,15 +62,25 @@ Tables are created as **heaps** on purpose — we bulk-load into heaps, then bui
 
 ### 4. Bulk-load the data
 
-`BULK INSERT` runs **inside SQL Server**, so the path must be readable by the **SQL Server service account** (not just your Windows user). Easiest options: put `./out` under a folder the service account can read, or grant it read on the repo folder. Then pass the absolute path:
+`data/sql/05_bulk_insert.sql` uses **SQLCMD variables** (`:setvar` / `$(DataPath)`) to point at your data folder. That means it must be run in **SQLCMD mode**, and you set the folder in one place near the top of the file:
 
-```bash
-sqlcmd -S localhost -d MetalsDW -i data/sql/05_bulk_insert.sql -v DataPath="C:\dev\mining-and-energy-pipeline\out"
+```sql
+:setvar DataPath "C:\dev\metals-trading-data-platform\_smoke"   -- or ...\out for the full load
 ```
 
-This loads all 15 tables and prints a row-count summary. `BATCHSIZE=500000` on the big facts keeps the transaction log bounded (the DB is in SIMPLE recovery from script 01).
+**Tip — load `_smoke` first.** For your first run, point `DataPath` at the small `_smoke` dataset, load it end-to-end, verify, *then* regenerate at `--scale large --out ./out`, change `DataPath` to `...\out`, and re-run. Faster feedback loop.
 
-> **Permission error (`Cannot bulk load. Operating system error code 5 / Access is denied`)?** The service account can't read the file. Grant the SQL Server service account (e.g. `NT SERVICE\MSSQLSERVER`) Read on the `out` folder, or move `out` somewhere it can read.
+Run it **one of two ways**:
+
+- **SSMS:** open the script, turn on **Query → SQLCMD Mode**, then Execute. (Without SQLCMD Mode you get `Incorrect syntax near ':'`.)
+- **sqlcmd.exe** (processes `:setvar` automatically):
+  ```bash
+  sqlcmd -S localhost -d MetalsDW -i data/sql/05_bulk_insert.sql
+  ```
+
+`BULK INSERT` runs **inside SQL Server**, so the folder must be readable by the **SQL Server service account** (not just your Windows user). This loads all 15 tables and prints a row-count summary. `BATCHSIZE=500000` on the big facts keeps the transaction log bounded (the DB is in SIMPLE recovery from script 01).
+
+> **Permission error (`Cannot bulk load. Operating system error code 5 / Access is denied`)?** The service account can't read the file. Grant the SQL Server service account (e.g. `NT SERVICE\MSSQLSERVER`) Read on the data folder, or move it somewhere it can read.
 
 ### 5. Build indexes and constraints (AFTER loading)
 
@@ -98,6 +109,7 @@ You're done when: `FactTrade` has your target row count, `TOP 5` shows realistic
 
 ## Troubleshooting
 
+- **`Incorrect syntax near ':'` on the bulk-load script** → you ran it as plain T-SQL. It needs SQLCMD mode: in SSMS turn on **Query → SQLCMD Mode**, or run it with `sqlcmd.exe`. Also make sure the `:setvar DataPath` line points at a folder that actually exists (`_smoke` or `out`).
 - **`sqlcmd` not found** → install "SQL Server command-line tools" (`sqlcmd`/`bcp`) or use SSMS to run each script.
 - **`BULK INSERT` row-terminator errors** → the files use LF (`0x0a`). If you edited/opened them and they became CRLF, re-generate rather than editing.
 - **Slow load** → ensure SIMPLE recovery (script 01 sets it), keep `TABLOCK`, and load into heaps before building the CCI (this order is already correct in the scripts).

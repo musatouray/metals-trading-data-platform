@@ -7,15 +7,24 @@
        field terminator = '|'      row terminator = '\n' (0x0a)
        header on line 1  (so FIRSTROW = 2)   encoding = UTF-8 (CODEPAGE 65001)
 
-   SQL Server must be able to READ the files from the path below. Either:
-     - point $(DataPath) at a folder the SQL Server service account can read, or
-     - use OPENROWSET/BULK from a share.
+   This script uses SQLCMD variables (:setvar / $(DataPath)). It MUST be run one
+   of these two ways, or you get "Incorrect syntax near ':'":
 
-   Run with sqlcmd, passing the output folder:
-     sqlcmd -S localhost -d MetalsDW -i data/sql/05_bulk_insert.sql ^
-            -v DataPath="C:\dev\mining-and-energy-pipeline\out"
+     A) SSMS: turn on SQLCMD Mode first -> menu Query > "SQLCMD Mode", then edit
+        the :setvar line below to your data folder and Execute.
+
+     B) sqlcmd.exe (processes :setvar automatically):
+        sqlcmd -S localhost -d MetalsDW -i data/sql/05_bulk_insert.sql
+
+   SQL Server must be able to READ the folder (the SQL Server SERVICE ACCOUNT,
+   not just your login). Grant it Read, or move the data somewhere it can reach.
+
+   SET THE DATA FOLDER HERE. For a quick test with the small smoke dataset use
+   the _smoke folder; for the full load use out (after --scale large --out ./out).
+   NOTE: this in-file :setvar takes precedence over any sqlcmd -v DataPath=...,
+   so edit this line rather than passing -v.
    ============================================================================= */
-:setvar DataPath "C:\dev\mining-and-energy-pipeline\out"
+:setvar DataPath "C:\dev\metals-trading-data-platform\_smoke"
 USE MetalsDW;
 GO
 
