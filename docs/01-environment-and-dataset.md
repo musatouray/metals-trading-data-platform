@@ -90,6 +90,25 @@ sqlcmd -S localhost -d MetalsDW -i data/sql/04_indexes_and_constraints.sql
 
 This adds dimension primary keys, a **clustered columnstore index** on every fact, and foreign keys (declared `WITH NOCHECK` to model a legacy DW that assumes—rather than enforces—referential integrity).
 
+### 6. Reloading with a different dataset (e.g. switching from `_smoke` to `large`)
+
+Reloading is a **drop + reload**, not an append — the surrogate keys are identical across scales (both start at 1), so loading `large` on top of `_smoke` would collide with the primary keys from `04`. To switch datasets cleanly:
+
+```bash
+# 1. Generate the large dataset (tens of minutes, ~2-4 GB)
+uv run --with numpy --with faker python data/generate_metals_warehouse.py --scale large --out ./out
+
+# 2. Drop the database, then reload from scratch (SQLCMD mode / sqlcmd.exe)
+sqlcmd -S localhost -i data/sql/00_reset_database.sql
+sqlcmd -S localhost -i data/sql/01_create_database.sql
+sqlcmd -S localhost -d MetalsDW -i data/sql/02_create_dimensions.sql
+sqlcmd -S localhost -d MetalsDW -i data/sql/03_create_facts.sql
+sqlcmd -S localhost -d MetalsDW -i data/sql/05_bulk_insert.sql   # DataPath now defaults to ...\out
+sqlcmd -S localhost -d MetalsDW -i data/sql/04_indexes_and_constraints.sql
+```
+
+The `05` script's `:setvar DataPath` now defaults to `...\out`; if you use SSMS SQLCMD Mode, confirm that line points at your large-dataset folder.
+
 ## Verification checkpoint
 
 Run in SSMS against `MetalsDW`:

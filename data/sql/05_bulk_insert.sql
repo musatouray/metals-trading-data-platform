@@ -24,7 +24,7 @@
    NOTE: this in-file :setvar takes precedence over any sqlcmd -v DataPath=...,
    so edit this line rather than passing -v.
    ============================================================================= */
-:setvar DataPath "C:\dev\metals-trading-data-platform\_smoke"
+:setvar DataPath "C:\dev\metals-trading-data-platform\out"
 USE MetalsDW;
 GO
 
