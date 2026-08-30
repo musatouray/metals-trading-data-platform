@@ -159,7 +159,7 @@
           "source": {
             "type": "SqlServerSource",
             "sqlReaderQuery": {
-              "value": "SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}",
+              "value": "SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark} AND ?DfDynamicRangePartitionCondition",
               "type": "Expression"
             },
             "additionalColumns": [

@@ -61,8 +61,8 @@ CREATE TABLE ctl.LoadWatermark (
 **c. `Lookup_FactTrade_Watermarks`** then **`Lookup_Source_MaxTradeKey`** — read the last-loaded `TradeKey` from `ctl.LoadWatermark` **(in `wh_metals`, via the Warehouse connection — not the gateway; the control table lives in Fabric, not on SQL Server)**, and the current `MAX(TradeKey)` from source **(via the gateway)**, to bound the incremental window.
 
 **d. `Copy_FactTrade_Incremental`** — the important one:
-- Source query: `SELECT * FROM dw.FactTrade WHERE TradeKey > <old> AND TradeKey <= <new>`.
-- **Partition option: Dynamic range** on `TradeKey`, with lower/upper bounds from the lookups, and **Degree of copy parallelism = 8**. This splits the large read into parallel range queries so the gateway isn't a single-threaded bottleneck.
+- Source query: `SELECT * FROM dw.FactTrade WHERE TradeKey > <old> AND TradeKey <= <new> AND ?DfDynamicRangePartitionCondition`.
+- **Partition option: Dynamic range** on `TradeKey`, with lower/upper bounds from the lookups, and **Degree of copy parallelism = 8**. This splits the large read into parallel range queries so the gateway isn't a single-threaded bottleneck. **The `?DfDynamicRangePartitionCondition` token is mandatory** in the query whenever you combine a custom query with Dynamic range — Fabric replaces it with each partition's `TradeKey` range at runtime.
 - Sink: `bronze.FactTrade`, **table action = Append**.
 
 **e. `Update_FactTrade_Watermark` (Script → `wh_metals`)** — advance the watermark to the new max:
@@ -121,6 +121,7 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 - **Slow copy** → raise parallel copies gradually; the bottleneck is usually the gateway host's CPU/network, not Fabric. Copy into bronze as-is (no transforms) — cleansing happens in Silver (guide 04).
 - **Type mismatches on sink** → let the Lakehouse sink auto-create the Delta table on first load; verify with `fab table schema`.
 - **`An integer precision value between 0 and 6 must be specified` (Init_Watermark_Control)** → Fabric Warehouse requires an explicit precision on `DATETIME2`. Use `DATETIME2(6)`, not bare `DATETIME2`. (This applies to all Warehouse DDL, including the Gold star schema in guide 06.)
+- **`SqlParallelIncorrectRangePartitionQueryReceived … should contain ?DfDynamicRangePartitionCondition`** → with Dynamic range partitioning + a custom source query, the query's `WHERE` clause must include the literal token `?DfDynamicRangePartitionCondition`; Fabric substitutes the per-partition range there. Add it (e.g. `… AND ?DfDynamicRangePartitionCondition`).
 
 ## Production best-practices applied (per Fabric medallion guidance)
 
@@ -261,8 +262,9 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
 **Activity 5 — `Copy_FactTrade_Incremental`** (Copy data) — arrow from Activity 4
 - **Source** → Connection: **On-prem SQL**; Use query: **Query**:
   ```
-  SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}
+  SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark} AND ?DfDynamicRangePartitionCondition
   ```
+  *(The `?DfDynamicRangePartitionCondition` token is required with Dynamic range + custom query. Match every `@activity('…')` name to the names you actually gave your activities.)*
 - **Source → Additional columns**: same four; `_source_table` = `FactTrade` (plain)
 - **Source → Partition option: Dynamic range**
   - Partition column: `TradeKey`
