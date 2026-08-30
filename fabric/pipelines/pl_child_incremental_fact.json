@@ -1,0 +1,134 @@
+{
+  "_comment": "BLUEPRINT for child pipeline 'pl_child_incremental_fact'. Metadata-driven incremental loader for ONE fact table, called once per fact by the parent pl_migrate_onprem via Execute Pipeline. Parameters: TableName, WatermarkColumn. Reads the last-loaded key from ctl.LoadWatermark (in wh_metals), the current max key from the on-prem source (via gateway), copies only the delta (Append), then advances the watermark. Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/03-migration-datafactory-gateway.md.",
+  "properties": {
+    "parameters": {
+      "TableName": { "type": "string" },
+      "WatermarkColumn": { "type": "string" }
+    },
+    "activities": [
+      {
+        "name": "GetOldWatermark",
+        "type": "Lookup",
+        "description": "Last-loaded key for this table, from the control table in wh_metals (0 if never loaded).",
+        "typeProperties": {
+          "source": {
+            "type": "DataWarehouseSource",
+            "sqlReaderQuery": {
+              "value": "SELECT CAST(ISNULL((SELECT WatermarkValue FROM ctl.LoadWatermark WHERE TableName='@{pipeline().parameters.TableName}'),0) AS BIGINT) AS OldWatermark",
+              "type": "Expression"
+            }
+          },
+          "firstRowOnly": true,
+          "datasetSettings": {
+            "type": "DataWarehouseTable",
+            "linkedService": {
+              "name": "wh_metals",
+              "properties": {
+                "type": "DataWarehouse",
+                "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "GetNewWatermark",
+        "type": "Lookup",
+        "dependsOn": [{ "activity": "GetOldWatermark", "dependencyConditions": ["Succeeded"] }],
+        "description": "Current max key in the on-prem source (via gateway) — the upper bound for this run.",
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": {
+              "value": "SELECT CAST(ISNULL(MAX(@{pipeline().parameters.WatermarkColumn}),0) AS BIGINT) AS NewWatermark FROM dw.@{pipeline().parameters.TableName}",
+              "type": "Expression"
+            }
+          },
+          "firstRowOnly": true,
+          "datasetSettings": {
+            "type": "SqlServerTable",
+            "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+          }
+        }
+      },
+      {
+        "name": "Copy_Incremental_Append",
+        "type": "Copy",
+        "dependsOn": [{ "activity": "GetNewWatermark", "dependencyConditions": ["Succeeded"] }],
+        "description": "Append only rows where OldWatermark < key <= NewWatermark. Skips entirely when there is nothing new (New <= Old still yields an empty, harmless range).",
+        "typeProperties": {
+          "source": {
+            "type": "SqlServerSource",
+            "sqlReaderQuery": {
+              "value": "SELECT * FROM dw.@{pipeline().parameters.TableName} WHERE @{pipeline().parameters.WatermarkColumn} > @{activity('GetOldWatermark').output.firstRow.OldWatermark} AND @{pipeline().parameters.WatermarkColumn} <= @{activity('GetNewWatermark').output.firstRow.NewWatermark}",
+              "type": "Expression"
+            },
+            "additionalColumns": [
+              { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
+              { "name": "_source_system", "value": "OnPrem-MetalsDW" },
+              { "name": "_source_table", "value": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
+              { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
+            ]
+          },
+          "sink": {
+            "type": "LakehouseTableSink",
+            "tableActionOption": "Append"
+          },
+          "translator": { "type": "TabularTranslator", "typeConversion": true },
+          "parallelCopies": 4,
+          "enableStaging": false
+        },
+        "inputs": [
+          {
+            "type": "DatasetReference",
+            "datasetSettings": {
+              "type": "SqlServerTable",
+              "typeProperties": { "schema": "dw", "table": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
+              "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+            }
+          }
+        ],
+        "outputs": [
+          {
+            "type": "DatasetReference",
+            "datasetSettings": {
+              "type": "LakehouseTable",
+              "typeProperties": { "schema": "bronze", "table": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
+              "linkedService": {
+                "name": "lh_metals",
+                "properties": {
+                  "type": "Lakehouse",
+                  "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "name": "UpdateWatermark",
+        "type": "Script",
+        "dependsOn": [{ "activity": "Copy_Incremental_Append", "dependencyConditions": ["Succeeded"] }],
+        "description": "Advance the watermark ONLY after a successful copy (idempotent restart).",
+        "typeProperties": {
+          "scripts": [
+            {
+              "type": "NonQuery",
+              "text": {
+                "value": "DELETE FROM ctl.LoadWatermark WHERE TableName='@{pipeline().parameters.TableName}';\nINSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc) VALUES ('@{pipeline().parameters.TableName}', @{activity('GetNewWatermark').output.firstRow.NewWatermark}, SYSUTCDATETIME());",
+                "type": "Expression"
+              }
+            }
+          ]
+        },
+        "linkedService": {
+          "name": "wh_metals",
+          "properties": {
+            "type": "DataWarehouse",
+            "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
+          }
+        }
+      }
+    ]
+  }
+}

@@ -17,7 +17,9 @@ This is the heart of the JD: *"migrate from our SQL-based data warehouse to a Mi
 - Guide 01 complete (`MetalsDW` loaded on local SQL Server).
 - Guide 02 complete (`Metals-Dev` workspace, `lh_metals`, `wh_metals`).
 - Your **on-premises data gateway** installed, running, and registered to your tenant.
-- Blueprint file: [`fabric/pipelines/pl_migrate_onprem.json`](../fabric/pipelines/pl_migrate_onprem.json) — a reference showing the exact activities, source queries, and partition settings to replicate. Connection/artifact IDs are tenant-specific, so build in the UI using this as the spec (importing raw needs those IDs filled in).
+- Blueprint files (references showing exact activities, queries, and settings to replicate; connection/artifact IDs are tenant-specific, so build in the UI using these as the spec):
+  - [`fabric/pipelines/pl_migrate_onprem.json`](../fabric/pipelines/pl_migrate_onprem.json) — the **parent** orchestrator.
+  - [`fabric/pipelines/pl_child_incremental_fact.json`](../fabric/pipelines/pl_child_incremental_fact.json) — a **reusable child** that incrementally loads one fact table (watermark lookup → delta Append → watermark update), called once per fact by the parent.
 
 ## Steps
 
@@ -54,7 +56,7 @@ CREATE TABLE ctl.LoadWatermark (
 - Sink: Lakehouse table `bronze.@{item()}`, **table action = Overwrite** (dimensions are small; full reload is simplest and always correct).
 - **Bronze metadata columns (best practice):** every Copy adds ingestion-tracking columns via the source's *Additional columns* setting — `_ingested_at_utc` (`@utcnow()`), `_source_system` (`OnPrem-MetalsDW`), `_source_table`, and `_pipeline_run_id` (`@pipeline().RunId`). These give Bronze an audit trail (when/where/which run each row came from) without touching source data — a requirement of the medallion pattern, and the basis for reprocessing and lineage.
 
-**c. `Lookup_FactTrade_Watermarks`** then **`Lookup_Source_MaxTradeKey`** — read the last-loaded `TradeKey` from `ctl.LoadWatermark`, and the current `MAX(TradeKey)` from source, to bound the incremental window.
+**c. `Lookup_FactTrade_Watermarks`** then **`Lookup_Source_MaxTradeKey`** — read the last-loaded `TradeKey` from `ctl.LoadWatermark` **(in `wh_metals`, via the Warehouse connection — not the gateway; the control table lives in Fabric, not on SQL Server)**, and the current `MAX(TradeKey)` from source **(via the gateway)**, to bound the incremental window.
 
 **d. `Copy_FactTrade_Incremental`** — the important one:
 - Source query: `SELECT * FROM dw.FactTrade WHERE TradeKey > <old> AND TradeKey <= <new>`.
@@ -69,7 +71,14 @@ INSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc)
 VALUES ('FactTrade', <NewWatermark>, SYSUTCDATETIME());
 ```
 
-**f. `ForEach_OtherFacts_Incremental`** — the remaining facts (`FactShipment`, `FactInventory`, `FactMarketPrice`, `FactFxRate`, `FactPnL`). At their size a full overwrite is fine; the blueprint shows the parameterized Copy. (Convert them to the same watermark pattern as an exercise/talking point.)
+**f. `ForEach_OtherFacts_Incremental`** — the remaining facts (`FactShipment`, `FactInventory`, `FactMarketPrice`, `FactFxRate`, `FactPnL`), loaded with a **metadata-driven** pattern:
+- The ForEach iterates the `IncrementalFacts` parameter (each entry = `{table, watermarkColumn}`) and, for each, runs an **Execute Pipeline** activity that calls the reusable child **`pl_child_incremental_fact`**, passing `TableName` and `WatermarkColumn`.
+- The child does the real incremental work per table: `GetOldWatermark` (from `ctl.LoadWatermark` in `wh_metals`) → `GetNewWatermark` (`MAX(key)` from source via gateway) → `Copy_Incremental_Append` (`WHERE key > old AND key <= new`, **sink action = Append**) → `UpdateWatermark`.
+- **Build the child pipeline first** (`pl_child_incremental_fact`, two parameters `TableName`/`WatermarkColumn`, four chained activities per the blueprint), then reference it from the parent's Execute Pipeline activity.
+
+> **Why a child pipeline and not inline?** Two production reasons. (1) **Reuse + correctness** — one tested incremental loader drives every fact, instead of copy-pasted logic that drifts. (2) **Decoupling** — this loop depends only on `Init_Watermark_Control`, *not* on `FactTrade`, so the 10M-row `FactTrade` timing out no longer blocks the five independent facts. `FactTrade` keeps its own branch only because it's the one table large enough to benefit from DynamicRange partitioning.
+>
+> **Append, not Overwrite:** because the child's source is watermark-*filtered* (only new rows), the sink must **Append**. Overwriting with a filtered extract would replace the whole Bronze table with just the delta — that *would* be data loss. (Dimensions use Overwrite because their extract is the *full* table.)
 
 ### 3. First run (full migration)
 
@@ -112,6 +121,10 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 
 ## Production best-practices applied (per Fabric medallion guidance)
 
+- **Genuinely incremental facts (Append + watermark)** — every fact loads only rows newer than its stored watermark and **appends**; no full re-scan, no accidental overwrite of history.
+- **Metadata-driven child pipeline** — one reusable `pl_child_incremental_fact` loads all incremental facts from a parameter list, so the logic is written and tested once (DRY), not copy-pasted per table.
+- **Independent fact loads decoupled** — the other-facts loop depends only on `Init_Watermark_Control`, so a `FactTrade` failure can't block the five smaller facts.
+- **Watermark state in `wh_metals`** — the control table lives in Fabric (queried over the Warehouse connection), not on the legacy source; the migration never writes to SQL Server.
 - **Bronze carries ingestion metadata** (`_ingested_at_utc`, `_source_system`, `_source_table`, `_pipeline_run_id`) — audit trail + reprocessing lineage.
 - **Raw land, no transforms** — cleansing/conformance is deferred to Silver (guide 04), so a source change never breaks the migration.
 - **Watermark advanced only after a successful copy** — the load is idempotent; a failed run doesn't move the watermark, so a re-run resumes correctly.
@@ -124,3 +137,5 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 - **"Where do you keep the watermark?"** A `ctl.LoadWatermark` table in the Warehouse — durable, queryable, transactional, and updated only after a successful copy so a failed run doesn't advance it (idempotent restart).
 - **"Why land raw into bronze with no transforms?"** Separation of concerns: bronze is a faithful, replayable copy of source; all cleansing/conformance is centralized in Silver. A source change never breaks the migration step.
 - **"Full vs incremental?"** Small dims: full reload (simpler, always consistent). Large facts: incremental by monotonic key to keep re-run cost proportional to change, not table size.
+- **"How is the incremental framework structured?"** Metadata-driven: a parameter list of `{table, watermarkColumn}` drives a `ForEach` that calls one reusable child pipeline per fact. Adding a new fact is a one-line parameter change, not a new pipeline. The child does lookup-old → lookup-new → filtered **Append** → update-watermark, and advances the watermark only on success.
+- **"What happens if the biggest table fails?"** Nothing downstream breaks — `FactTrade` is on its own branch and the other facts depend only on the control-table init, so they load independently and in parallel. Overwrite is reserved for full-extract dimensions; filtered fact extracts always Append, so a partial extract can never wipe Bronze history.

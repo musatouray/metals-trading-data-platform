@@ -1,5 +1,5 @@
 {
-  "_comment": "BLUEPRINT for the Fabric Data Factory pipeline 'pl_migrate_onprem'. Migrates MetalsDW from on-prem SQL Server (via the on-premises data gateway) into lh_metals bronze. Placeholders in <ANGLE_BRACKETS> are tenant-specific: set them when you build/import in your workspace. See docs/03-migration-datafactory-gateway.md for the guided build. Pattern: dimensions = full reload; facts = incremental by watermark; FactTrade also uses DynamicRange source partitioning for parallel copy.",
+  "_comment": "BLUEPRINT for the PARENT Fabric Data Factory pipeline 'pl_migrate_onprem'. Migrates MetalsDW from on-prem SQL Server (via the on-premises data gateway) into lh_metals bronze. Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/03-migration-datafactory-gateway.md. Pattern: dimensions = full reload (Overwrite); FactTrade = incremental Append with DynamicRange partitioned parallel copy (its own branch, since it is the 10M-row table that benefits from partitioning); the other 5 facts = incremental Append via the reusable child pipeline pl_child_incremental_fact, called per-table in a ForEach. FactTrade and the other-facts loop both depend only on Init_Watermark_Control, so they run in parallel and a FactTrade failure does not block the others. All watermark state lives in ctl.LoadWatermark in wh_metals.",
   "properties": {
     "parameters": {
       "DimensionTables": {
@@ -115,16 +115,22 @@
         "name": "Lookup_FactTrade_Watermarks",
         "type": "Lookup",
         "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
-        "description": "Read the last-loaded TradeKey from control, and the current max TradeKey from source, to bound the incremental copy.",
+        "description": "Read the last-loaded TradeKey from the control table in wh_metals (0 if never loaded).",
         "typeProperties": {
           "source": {
-            "type": "SqlServerSource",
+            "type": "DataWarehouseSource",
             "sqlReaderQuery": "SELECT CAST(ISNULL((SELECT WatermarkValue FROM ctl.LoadWatermark WHERE TableName='FactTrade'),0) AS BIGINT) AS OldWatermark"
           },
           "firstRowOnly": true,
           "datasetSettings": {
-            "type": "SqlServerTable",
-            "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+            "type": "DataWarehouseTable",
+            "linkedService": {
+              "name": "wh_metals",
+              "properties": {
+                "type": "DataWarehouse",
+                "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
+              }
+            }
           }
         }
       },
@@ -230,60 +236,28 @@
       {
         "name": "ForEach_OtherFacts_Incremental",
         "type": "ForEach",
-        "dependsOn": [{ "activity": "Update_FactTrade_Watermark", "dependencyConditions": ["Succeeded"] }],
-        "description": "Same watermark pattern for the remaining facts (no DynamicRange needed at their size). Build one Copy inside, parameterized by @item().table and @item().watermarkColumn, following the FactTrade example above.",
+        "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
+        "description": "Metadata-driven incremental load of the remaining facts. Depends only on Init_Watermark_Control (NOT on FactTrade) so a FactTrade failure does not block these independent tables. Each iteration calls the reusable child pipeline pl_child_incremental_fact, which does the per-table watermark lookup, delta Append, and watermark update.",
         "typeProperties": {
           "items": { "value": "@pipeline().parameters.IncrementalFacts", "type": "Expression" },
           "isSequential": false,
           "batchCount": 3,
           "activities": [
             {
-              "name": "Copy_Fact_Incremental",
-              "type": "Copy",
+              "name": "Execute_Child_Fact_Load",
+              "type": "ExecutePipeline",
+              "description": "Run the incremental loader for one fact table.",
               "typeProperties": {
-                "source": {
-                  "type": "SqlServerSource",
-                  "sqlReaderQuery": {
-                    "value": "SELECT * FROM dw.@{item().table}",
-                    "type": "Expression"
-                  },
-                  "additionalColumns": [
-                    { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
-                    { "name": "_source_system", "value": "OnPrem-MetalsDW" },
-                    { "name": "_source_table", "value": { "value": "@item().table", "type": "Expression" } },
-                    { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
-                  ]
+                "pipeline": {
+                  "referenceName": "pl_child_incremental_fact",
+                  "type": "PipelineReference"
                 },
-                "sink": { "type": "LakehouseTableSink", "tableActionOption": "Overwrite" },
-                "translator": { "type": "TabularTranslator", "typeConversion": true },
-                "enableStaging": false
-              },
-              "inputs": [
-                {
-                  "type": "DatasetReference",
-                  "datasetSettings": {
-                    "type": "SqlServerTable",
-                    "typeProperties": { "schema": "dw", "table": { "value": "@item().table", "type": "Expression" } },
-                    "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
-                  }
+                "waitOnCompletion": true,
+                "parameters": {
+                  "TableName": { "value": "@item().table", "type": "Expression" },
+                  "WatermarkColumn": { "value": "@item().watermarkColumn", "type": "Expression" }
                 }
-              ],
-              "outputs": [
-                {
-                  "type": "DatasetReference",
-                  "datasetSettings": {
-                    "type": "LakehouseTable",
-                    "typeProperties": { "schema": "bronze", "table": { "value": "@item().table", "type": "Expression" } },
-                    "linkedService": {
-                      "name": "lh_metals",
-                      "properties": {
-                        "type": "Lakehouse",
-                        "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
-                      }
-                    }
-                  }
-                }
-              ]
+              }
             }
           ]
         }
