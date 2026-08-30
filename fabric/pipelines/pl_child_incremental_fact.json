@@ -52,10 +52,26 @@
         }
       },
       {
+        "name": "Delete_Range_Bronze",
+        "type": "TridentNotebook",
+        "dependsOn": [{ "activity": "GetNewWatermark", "dependencyConditions": ["Succeeded"] }],
+        "description": "Idempotency: delete the (old, new] key range from bronze.<table> before the append, so a mid-transfer Copy failure can be retried without duplicating rows. No-op on first load or empty range.",
+        "typeProperties": {
+          "notebookId": "<NB_BRONZE_DELETE_RANGE_ID>",
+          "workspaceId": "<WORKSPACE_ID>",
+          "parameters": {
+            "table_name": { "value": { "value": "@pipeline().parameters.TableName", "type": "Expression" }, "type": "string" },
+            "key_column": { "value": { "value": "@pipeline().parameters.WatermarkColumn", "type": "Expression" }, "type": "string" },
+            "low": { "value": { "value": "@activity('GetOldWatermark').output.firstRow.OldWatermark", "type": "Expression" }, "type": "int" },
+            "high": { "value": { "value": "@activity('GetNewWatermark').output.firstRow.NewWatermark", "type": "Expression" }, "type": "int" }
+          }
+        }
+      },
+      {
         "name": "Copy_Incremental_Append",
         "type": "Copy",
-        "dependsOn": [{ "activity": "GetNewWatermark", "dependencyConditions": ["Succeeded"] }],
-        "description": "Append only rows where OldWatermark < key <= NewWatermark. Skips entirely when there is nothing new (New <= Old still yields an empty, harmless range).",
+        "dependsOn": [{ "activity": "Delete_Range_Bronze", "dependencyConditions": ["Succeeded"] }],
+        "description": "Append only rows where OldWatermark < key <= NewWatermark. The preceding Delete_Range_Bronze makes this retry-safe. Skips entirely when there is nothing new (New <= Old yields an empty, harmless range).",
         "typeProperties": {
           "source": {
             "type": "SqlServerSource",

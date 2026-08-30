@@ -19,7 +19,8 @@ This is the heart of the JD: *"migrate from our SQL-based data warehouse to a Mi
 - Your **on-premises data gateway** installed, running, and registered to your tenant.
 - Blueprint files (references showing exact activities, queries, and settings to replicate; connection/artifact IDs are tenant-specific, so build in the UI using these as the spec):
   - [`fabric/pipelines/pl_migrate_onprem.json`](../fabric/pipelines/pl_migrate_onprem.json) — the **parent** orchestrator.
-  - [`fabric/pipelines/pl_child_incremental_fact.json`](../fabric/pipelines/pl_child_incremental_fact.json) — a **reusable child** that incrementally loads one fact table (watermark lookup → delta Append → watermark update), called once per fact by the parent.
+  - [`fabric/pipelines/pl_child_incremental_fact.json`](../fabric/pipelines/pl_child_incremental_fact.json) — a **reusable child** that incrementally loads one fact table (watermark lookup → range delete → delta Append → watermark update), called once per fact by the parent.
+  - [`fabric/notebooks/nb_bronze_delete_range.py`](../fabric/notebooks/nb_bronze_delete_range.py) — a small parameterized Spark notebook that deletes a key-range from a Bronze table before the append (retry-safety). **Create this notebook first** and bind its default lakehouse to `lh_metals`; both pipelines reference it.
 
 ## Steps
 
@@ -126,6 +127,7 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 ## Production best-practices applied (per Fabric medallion guidance)
 
 - **Genuinely incremental facts (Append + watermark)** — every fact loads only rows newer than its stored watermark and **appends**; no full re-scan, no accidental overwrite of history.
+- **Idempotent, retry-safe batches (delete-range-before-append)** — a Spark notebook (`nb_bronze_delete_range`) deletes the `(old, new]` key range from the Bronze table before the Append. If a Copy dies mid-transfer, the retry removes the partial rows first, so re-running never duplicates — closing the one gap a plain Append + watermark leaves open.
 - **Metadata-driven child pipeline** — one reusable `pl_child_incremental_fact` loads all incremental facts from a parameter list, so the logic is written and tested once (DRY), not copy-pasted per table.
 - **Independent fact loads decoupled** — the other-facts loop depends only on `Init_Watermark_Control`, so a `FactTrade` failure can't block the five smaller facts.
 - **Watermark state in `wh_metals`** — the control table lives in Fabric (queried over the Warehouse connection), not on the legacy source; the migration never writes to SQL Server.
@@ -143,6 +145,7 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 - **"Full vs incremental?"** Small dims: full reload (simpler, always consistent). Large facts: incremental by monotonic key to keep re-run cost proportional to change, not table size.
 - **"How is the incremental framework structured?"** Metadata-driven: a parameter list of `{table, watermarkColumn}` drives a `ForEach` that calls one reusable child pipeline per fact. Adding a new fact is a one-line parameter change, not a new pipeline. The child does lookup-old → lookup-new → filtered **Append** → update-watermark, and advances the watermark only on success.
 - **"What happens if the biggest table fails?"** Nothing downstream breaks — `FactTrade` is on its own branch and the other facts depend only on the control-table init, so they load independently and in parallel. Overwrite is reserved for full-extract dimensions; filtered fact extracts always Append, so a partial extract can never wipe Bronze history.
+- **"How is the append made idempotent?"** Before each Append I delete the same `(old, new]` key range from the Bronze Delta table via a Spark notebook (the lakehouse SQL endpoint is read-only, so DELETE must run in Spark). A Copy that fails mid-transfer leaves partial rows; the retry deletes them first, then re-appends — so re-running is always safe. The watermark still advances only after a fully successful copy.
 
 ---
 
@@ -204,7 +207,18 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
 - **Destination** → Connection: **Workspace → Lakehouse → `lh_metals`**; **Schema** `bronze`; **Table name** (dynamic) `@{pipeline().parameters.TableName}`; **Table action: Append**
 - **Settings** (optional): Degree of copy parallelism = `4`
 
-**Activity 4 — `UpdateWatermark`** (Script) — arrow from Activity 3
+**Activity 3b — `Delete_Range_Bronze`** (Notebook) — insert **between** GetNewWatermark and the Copy; arrow from Activity 2
+- Notebook: **`nb_bronze_delete_range`**
+- **Base parameters:**
+  | Name | Value | Kind |
+  |---|---|---|
+  | `table_name` | `@pipeline().parameters.TableName` | dynamic |
+  | `key_column` | `@pipeline().parameters.WatermarkColumn` | dynamic |
+  | `low` | `@activity('GetOldWatermark').output.firstRow.OldWatermark` | dynamic (int) |
+  | `high` | `@activity('GetNewWatermark').output.firstRow.NewWatermark` | dynamic (int) |
+- Then repoint **Activity 3 (`Copy_Incremental_Append`)** so its incoming arrow comes from `Delete_Range_Bronze` (not directly from GetNewWatermark).
+
+**Activity 4 — `UpdateWatermark`** (Script) — arrow from the Copy
 - Connection: **Workspace → Warehouse → `wh_metals`**
 - Script type: **NonQuery**
 - Script (dynamic):
@@ -214,7 +228,7 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
   VALUES ('@{pipeline().parameters.TableName}', @{activity('GetNewWatermark').output.firstRow.NewWatermark}, SYSUTCDATETIME());
   ```
 
-**Chain:** `GetOldWatermark → GetNewWatermark → Copy_Incremental_Append → UpdateWatermark`. Save.
+**Chain:** `GetOldWatermark → GetNewWatermark → Delete_Range_Bronze → Copy_Incremental_Append → UpdateWatermark`. Save.
 
 ---
 
@@ -259,7 +273,11 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
 - Use query: **Query**: `SELECT CAST(ISNULL(MAX(TradeKey),0) AS BIGINT) AS NewWatermark FROM dw.FactTrade`
 - **First row only:** ✅
 
-**Activity 5 — `Copy_FactTrade_Incremental`** (Copy data) — arrow from Activity 4
+**Activity 4b — `Delete_Range_Bronze_FactTrade`** (Notebook) — arrow from Activity 4
+- Notebook: **`nb_bronze_delete_range`**
+- **Base parameters:** `table_name` = `FactTrade` (plain), `key_column` = `TradeKey` (plain), `low` = `@activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark` (dynamic), `high` = `@activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark` (dynamic)
+
+**Activity 5 — `Copy_FactTrade_Incremental`** (Copy data) — arrow from Activity 4b (`Delete_Range_Bronze_FactTrade`)
 - **Source** → Connection: **On-prem SQL**; Use query: **Query**:
   ```
   SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark} AND ?DfDynamicRangePartitionCondition
@@ -296,9 +314,12 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
 ```
 Init_Watermark_Control ─┬─▶ ForEach_Dimension_FullLoad
                         ├─▶ Lookup_FactTrade_Watermarks ─▶ Lookup_Source_MaxTradeKey
-                        │        ─▶ Copy_FactTrade_Incremental ─▶ Update_FactTrade_Watermark
+                        │        ─▶ Delete_Range_Bronze_FactTrade ─▶ Copy_FactTrade_Incremental
+                        │        ─▶ Update_FactTrade_Watermark
                         └─▶ ForEach_OtherFacts_Incremental (─▶ Execute_Child_Fact_Load)
 ```
+
+The child pipeline chain (inside `Execute_Child_Fact_Load`) is: `GetOldWatermark → GetNewWatermark → Delete_Range_Bronze → Copy_Incremental_Append → UpdateWatermark`.
 
 Three branches fan out from `Init_Watermark_Control` and run in parallel: dimensions, the FactTrade chain, and the other-facts loop. Save, then **Run**.
 

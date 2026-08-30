@@ -151,10 +151,26 @@
         }
       },
       {
+        "name": "Delete_Range_Bronze_FactTrade",
+        "type": "TridentNotebook",
+        "dependsOn": [{ "activity": "Lookup_Source_MaxTradeKey", "dependencyConditions": ["Succeeded"] }],
+        "description": "Idempotency: delete the (old, new] TradeKey range from bronze.FactTrade before the partitioned append, so a mid-transfer failure can be retried without duplicates. No-op on first load.",
+        "typeProperties": {
+          "notebookId": "<NB_BRONZE_DELETE_RANGE_ID>",
+          "workspaceId": "<WORKSPACE_ID>",
+          "parameters": {
+            "table_name": { "value": "FactTrade", "type": "string" },
+            "key_column": { "value": "TradeKey", "type": "string" },
+            "low": { "value": { "value": "@activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark", "type": "Expression" }, "type": "int" },
+            "high": { "value": { "value": "@activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark", "type": "Expression" }, "type": "int" }
+          }
+        }
+      },
+      {
         "name": "Copy_FactTrade_Incremental",
         "type": "Copy",
-        "dependsOn": [{ "activity": "Lookup_Source_MaxTradeKey", "dependencyConditions": ["Succeeded"] }],
-        "description": "Incremental copy of new trades (OldWatermark < TradeKey <= NewWatermark). DynamicRange partitioning parallelizes the read of the large fact across the gateway.",
+        "dependsOn": [{ "activity": "Delete_Range_Bronze_FactTrade", "dependencyConditions": ["Succeeded"] }],
+        "description": "Incremental copy of new trades (OldWatermark < TradeKey <= NewWatermark). DynamicRange partitioning parallelizes the read of the large fact across the gateway. Preceded by Delete_Range_Bronze_FactTrade for retry-safety.",
         "typeProperties": {
           "source": {
             "type": "SqlServerSource",
