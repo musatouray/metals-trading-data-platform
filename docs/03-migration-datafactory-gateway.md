@@ -37,7 +37,7 @@ In the Fabric portal → **Settings ⚙ → Manage connections and gateways → 
 
 ### 2. Create the pipeline
 
-In `Metals-Dev` → **New item → Data pipeline** → name it **`pl_migrate_onprem`**. Build the activities to match the blueprint:
+You'll build **two** pipelines: the reusable child **`pl_child_incremental_fact`** (build this first — steps in **f** below), then the **`pl_migrate_onprem`** parent that orchestrates everything. Create the parent via `Metals-Dev` → **New item → Data pipeline** → name it **`pl_migrate_onprem`**, and build its activities to match the blueprint:
 
 **a. `Init_Watermark_Control` (Script activity → `wh_metals`)** — creates the control table that remembers how far each fact has been loaded:
 
