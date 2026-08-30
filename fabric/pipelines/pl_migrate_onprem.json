@@ -32,7 +32,7 @@
           "scripts": [
             {
               "type": "NonQuery",
-              "text": "IF SCHEMA_ID('ctl') IS NULL EXEC('CREATE SCHEMA ctl');\nIF OBJECT_ID('ctl.LoadWatermark') IS NULL\nCREATE TABLE ctl.LoadWatermark (TableName VARCHAR(128) NOT NULL, WatermarkValue BIGINT NOT NULL, LoadedAtUtc DATETIME2 NOT NULL);"
+              "text": "IF SCHEMA_ID('ctl') IS NULL EXEC('CREATE SCHEMA ctl');\nIF OBJECT_ID('ctl.LoadWatermark') IS NULL\nCREATE TABLE ctl.LoadWatermark (TableName VARCHAR(128) NOT NULL, WatermarkValue BIGINT NOT NULL, LoadedAtUtc DATETIME2(6) NOT NULL);"
             }
           ]
         },

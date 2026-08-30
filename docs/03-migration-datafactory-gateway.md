@@ -49,7 +49,7 @@ IF OBJECT_ID('ctl.LoadWatermark') IS NULL
 CREATE TABLE ctl.LoadWatermark (
     TableName      VARCHAR(128) NOT NULL,
     WatermarkValue BIGINT       NOT NULL,
-    LoadedAtUtc    DATETIME2     NOT NULL
+    LoadedAtUtc    DATETIME2(6)  NOT NULL
 );
 ```
 
@@ -120,6 +120,7 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 - **`DynamicRange` errors** → the partition column must be numeric/date and non-null; `TradeKey` (BIGINT surrogate) is ideal. Reduce parallelism if the local box is CPU-bound.
 - **Slow copy** → raise parallel copies gradually; the bottleneck is usually the gateway host's CPU/network, not Fabric. Copy into bronze as-is (no transforms) — cleansing happens in Silver (guide 04).
 - **Type mismatches on sink** → let the Lakehouse sink auto-create the Delta table on first load; verify with `fab table schema`.
+- **`An integer precision value between 0 and 6 must be specified` (Init_Watermark_Control)** → Fabric Warehouse requires an explicit precision on `DATETIME2`. Use `DATETIME2(6)`, not bare `DATETIME2`. (This applies to all Warehouse DDL, including the Gold star schema in guide 06.)
 
 ## Production best-practices applied (per Fabric medallion guidance)
 
@@ -235,7 +236,7 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
   CREATE TABLE ctl.LoadWatermark (
       TableName      VARCHAR(128) NOT NULL,
       WatermarkValue BIGINT       NOT NULL,
-      LoadedAtUtc    DATETIME2     NOT NULL
+      LoadedAtUtc    DATETIME2(6)  NOT NULL
   );
   ```
 
