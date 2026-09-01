@@ -48,7 +48,7 @@
         }
       },
       {
-        "name": "ForEach_Dimension_FullLoad",
+        "name": "Dimensions_FullLoad",
         "type": "ForEach",
         "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
         "typeProperties": {
@@ -107,6 +107,27 @@
                   }
                 }
               ]
+            },
+            {
+              "name": "Notify_Teams_OnFail_Dim",
+              "type": "Teams",
+              "dependsOn": [{ "activity": "Copy_Dimension", "dependencyConditions": ["Failed"] }],
+              "_comment": "INSIDE the ForEach so @item() and activity('Copy_Dimension') resolve. Teams 'Post message' configured in the UI; type/props illustrative. See docs/03 Observability.",
+              "typeProperties": {
+                "connection": "<TEAMS_CONNECTION_ID>",
+                "subject": { "value": "Table @{item()} failed during full reload", "type": "Expression" },
+                "message": { "value": "<p>Error:</p><p>@{activity('Copy_Dimension').output.error.message}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+              }
+            },
+            {
+              "name": "Raise_Failure_Dim",
+              "type": "Fail",
+              "dependsOn": [{ "activity": "Notify_Teams_OnFail_Dim", "dependencyConditions": ["Succeeded"] }],
+              "description": "Re-raise after notifying so the pipeline still reports Failed (a handled failure path would otherwise mark it Succeeded).",
+              "typeProperties": {
+                "message": { "value": "Full reload failed for dimension @{item()}. See the Teams alert.", "type": "Expression" },
+                "errorCode": "DimensionFullLoadFailed"
+              }
             }
           ]
         }
@@ -227,6 +248,27 @@
         ]
       },
       {
+        "name": "Notify_Teams_OnFail_FactTrade",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Copy_FactTrade_Incremental", "dependencyConditions": ["Failed"] }],
+        "_comment": "Top-level activity — the referenced activities are all in the parent scope. Teams 'Post message' configured in the UI; type/props illustrative. See docs/03 Observability.",
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Table FactTrade failed during incremental append", "type": "Expression" },
+          "message": { "value": "<p>Error:</p><p>@{activity('Copy_FactTrade_Incremental').output.error.message}</p><p>Boundary limits:</p><p>Low=@{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} | High=@{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure_FactTrade",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Teams_OnFail_FactTrade", "dependencyConditions": ["Succeeded"] }],
+        "description": "Re-raise after notifying so the pipeline still reports Failed.",
+        "typeProperties": {
+          "message": { "value": "Incremental append failed for FactTrade. See the Teams alert.", "type": "Expression" },
+          "errorCode": "FactTradeIncrementalFailed"
+        }
+      },
+      {
         "name": "Update_FactTrade_Watermark",
         "type": "Script",
         "dependsOn": [{ "activity": "Copy_FactTrade_Incremental", "dependencyConditions": ["Succeeded"] }],
@@ -250,7 +292,7 @@
         }
       },
       {
-        "name": "ForEach_OtherFacts_Incremental",
+        "name": "OtherFacts_IncrementalLoad",
         "type": "ForEach",
         "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
         "description": "Metadata-driven incremental load of the remaining facts. Depends only on Init_Watermark_Control (NOT on FactTrade) so a FactTrade failure does not block these independent tables. Each iteration calls the reusable child pipeline pl_child_incremental_fact, which does the per-table watermark lookup, delta Append, and watermark update.",

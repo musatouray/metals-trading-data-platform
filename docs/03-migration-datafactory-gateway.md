@@ -54,7 +54,7 @@ CREATE TABLE ctl.LoadWatermark (
 );
 ```
 
-**b. `ForEach_Dimension_FullLoad`** — iterate the 9 dimension tables (parameter `DimensionTables`), each a **Copy** activity:
+**b. `Dimensions_FullLoad`** — iterate the 9 dimension tables (parameter `DimensionTables`), each a **Copy** activity:
 - Source: SQL Server, query `SELECT * FROM dw.@{item()}`, via the gateway connection.
 - Sink: Lakehouse table `bronze.@{item()}`, **table action = Overwrite** (dimensions are small; full reload is simplest and always correct).
 - **Bronze metadata columns (best practice):** every Copy adds ingestion-tracking columns via the source's *Additional columns* setting — `_ingested_at_utc` (`@utcnow()`), `_source_system` (`OnPrem-MetalsDW`), `_source_table`, and `_pipeline_run_id` (`@pipeline().RunId`). These give Bronze an audit trail (when/where/which run each row came from) without touching source data — a requirement of the medallion pattern, and the basis for reprocessing and lineage.
@@ -74,7 +74,7 @@ INSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc)
 VALUES ('FactTrade', <NewWatermark>, SYSUTCDATETIME());
 ```
 
-**f. `ForEach_OtherFacts_Incremental`** — the remaining facts (`FactShipment`, `FactInventory`, `FactMarketPrice`, `FactFxRate`, `FactPnL`), loaded with a **metadata-driven** pattern:
+**f. `OtherFacts_IncrementalLoad`** — the remaining facts (`FactShipment`, `FactInventory`, `FactMarketPrice`, `FactFxRate`, `FactPnL`), loaded with a **metadata-driven** pattern:
 - The ForEach iterates the `IncrementalFacts` parameter (each entry = `{table, watermarkColumn}`) and, for each, runs an **Execute Pipeline** activity that calls the reusable child **`pl_child_incremental_fact`**, passing `TableName` and `WatermarkColumn`.
 - The child does the real incremental work per table: `GetOldWatermark` (from `ctl.LoadWatermark` in `wh_metals`) → `GetNewWatermark` (`MAX(key)` from source via gateway) → `Copy_Incremental_Append` (`WHERE key > old AND key <= new`, **sink action = Append**) → `UpdateWatermark`.
 - **Build the child pipeline first** (`pl_child_incremental_fact`, two parameters `TableName`/`WatermarkColumn`, four chained activities per the blueprint), then reference it from the parent's Execute Pipeline activity.
@@ -82,6 +82,28 @@ VALUES ('FactTrade', <NewWatermark>, SYSUTCDATETIME());
 > **Why a child pipeline and not inline?** Two production reasons. (1) **Reuse + correctness** — one tested incremental loader drives every fact, instead of copy-pasted logic that drifts. (2) **Decoupling** — this loop depends only on `Init_Watermark_Control`, *not* on `FactTrade`, so the 10M-row `FactTrade` timing out no longer blocks the five independent facts. `FactTrade` keeps its own branch only because it's the one table large enough to benefit from DynamicRange partitioning.
 >
 > **Append, not Overwrite:** because the child's source is watermark-*filtered* (only new rows), the sink must **Append**. Overwriting with a filtered extract would replace the whole Bronze table with just the delta — that *would* be data loss. (Dimensions use Overwrite because their extract is the *full* table.)
+
+### Observability — failure alerts (Teams + a Fail activity)
+
+Each critical Copy has a failure path that posts to a Teams channel **and then re-raises**:
+
+`Copy_* —(on fail)→ Notify_Teams_OnFail —(on success)→ Raise_Failure`
+
+- **Teams "Post message"** activity → your Fabric Platform channel, with a subject/message that self-identifies the table, the error, the watermark bounds, and the run id.
+- **The `Fail` activity after the Teams post is mandatory.** Without it, Fabric treats the failure as *handled* (the Teams activity succeeded) and can mark the **whole pipeline Succeeded** — a silent failure that leaves the watermark un-advanced while monitoring shows green. The `Fail` activity re-raises so the pipeline correctly reports **Failed**.
+
+Three notifications, placed where failures actually happen:
+
+- **Dimensions** — `Notify_Teams_OnFail_Dim` sits **inside** `Dimensions_FullLoad`, on `Copy_Dimension`'s fail node (so `@item()` and `activity('Copy_Dimension')` resolve). Subject: *Table @{item()} failed during full reload* (full reload, not "incremental append").
+- **FactTrade** — `Notify_Teams_OnFail_FactTrade` at parent top level on `Copy_FactTrade_Incremental`'s fail node; the message includes the watermark bounds.
+- **Other facts** — handled **inside the child** (`Notify_Teams_OnFail` + `Raise_Failure` on `Copy_Incremental_Append`). The child's `Fail` propagates up through the Invoke Pipeline activity and fails the parent, so there's no duplicate parent-level alert and each message carries the specific `TableName`.
+
+Triage-friendly message tail (add to every alert):
+```
+<p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>
+```
+
+> The Teams activity uses an Office 365 / Teams **connection** (OAuth) — same personal-token-expiry caveat as the Invoke Pipeline connection. For unattended runs prefer a service principal / workspace identity where the connector allows it.
 
 ### 3. First run (full migration)
 
@@ -132,6 +154,8 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 - **Metadata-driven child pipeline** — one reusable `pl_child_incremental_fact` loads all incremental facts from a parameter list, so the logic is written and tested once (DRY), not copy-pasted per table.
 - **Independent fact loads decoupled** — the other-facts loop depends only on `Init_Watermark_Control`, so a `FactTrade` failure can't block the five smaller facts.
 - **Watermark state in `wh_metals`** — the control table lives in Fabric (queried over the Warehouse connection), not on the legacy source; the migration never writes to SQL Server.
+- **Failure alerting that doesn't lie** — each critical Copy posts to Teams on failure and then hits a **`Fail` activity** to re-raise, so a handled failure path can't leave the pipeline falsely green.
+- **Consistent activity naming** — containers named by intent (`Dimensions_FullLoad`, `OtherFacts_IncrementalLoad`); leaf activities by action + subject (`Copy_FactTrade`, `Update_Watermark`); no spaces; names stable once referenced by `@activity('…')`.
 - **Bronze carries ingestion metadata** (`_ingested_at_utc`, `_source_system`, `_source_table`, `_pipeline_run_id`) — audit trail + reprocessing lineage.
 - **Raw land, no transforms** — cleansing/conformance is deferred to Silver (guide 04), so a source change never breaks the migration.
 - **Watermark advanced only after a successful copy** — the load is idempotent; a failed run doesn't move the watermark, so a re-run resumes correctly.
@@ -146,6 +170,7 @@ fab ls "Metals-Dev.Workspace/lh_metals.Lakehouse/Tables/bronze"
 - **"Full vs incremental?"** Small dims: full reload (simpler, always consistent). Large facts: incremental by monotonic key to keep re-run cost proportional to change, not table size.
 - **"How is the incremental framework structured?"** Metadata-driven: a parameter list of `{table, watermarkColumn}` drives a `ForEach` that calls one reusable child pipeline per fact. Adding a new fact is a one-line parameter change, not a new pipeline. The child does lookup-old → lookup-new → filtered **Append** → update-watermark, and advances the watermark only on success.
 - **"What happens if the biggest table fails?"** Nothing downstream breaks — `FactTrade` is on its own branch and the other facts depend only on the control-table init, so they load independently and in parallel. Overwrite is reserved for full-extract dimensions; filtered fact extracts always Append, so a partial extract can never wipe Bronze history.
+- **"How do you alert on failure without hiding it?"** Each Copy's fail node posts to Teams, then a **Fail activity** re-raises. That last step matters: in Data Factory, an activity whose only failure successor *succeeds* is considered handled, and the pipeline can report **Succeeded** — a silent failure. The Fail activity keeps the pipeline honest (reports Failed) while still sending the alert.
 - **"How is the append made idempotent?"** Before each Append I delete the same `(old, new]` key range from the Bronze Delta table via a Spark notebook (the lakehouse SQL endpoint is read-only, so DELETE must run in Spark). A Copy that fails mid-transfer leaves partial rows; the retry deletes them first, then re-appends — so re-running is always safe. The watermark still advances only after a fully successful copy.
 
 ---
@@ -256,7 +281,7 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
   );
   ```
 
-**Activity 2 — `ForEach_Dimension_FullLoad`** (ForEach) — arrow from Activity 1
+**Activity 2 — `Dimensions_FullLoad`** (ForEach) — arrow from Activity 1
 - **Settings** → Items (dynamic): `@pipeline().parameters.DimensionTables`
 - Sequential: **unchecked**; Batch count: `4`
 - **Inside** the ForEach (click the pencil/edit icon), add one **Copy data** named **`Copy_Dimension`**:
@@ -300,7 +325,7 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
   VALUES ('FactTrade', @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}, SYSUTCDATETIME());
   ```
 
-**Activity 7 — `ForEach_OtherFacts_Incremental`** (ForEach) — **arrow from Activity 1** (`Init_Watermark_Control`), *not* from FactTrade
+**Activity 7 — `OtherFacts_IncrementalLoad`** (ForEach) — **arrow from Activity 1** (`Init_Watermark_Control`), *not* from FactTrade
 - **Settings** → Items (dynamic): `@pipeline().parameters.IncrementalFacts`
 - Sequential: **unchecked**; Batch count: `3`
 - **Inside** the ForEach, add one **Execute pipeline** named **`Execute_Child_Fact_Load`**:
@@ -313,14 +338,16 @@ Handles **one** fact table. It is a straight 4-activity chain — **no ForEach**
 **Wiring summary (parent):**
 
 ```
-Init_Watermark_Control ─┬─▶ ForEach_Dimension_FullLoad
+Init_Watermark_Control ─┬─▶ Dimensions_FullLoad
                         ├─▶ Lookup_FactTrade_Watermarks ─▶ Lookup_Source_MaxTradeKey
                         │        ─▶ Delete_Range_Bronze_FactTrade ─▶ Copy_FactTrade_Incremental
                         │        ─▶ Update_FactTrade_Watermark
-                        └─▶ ForEach_OtherFacts_Incremental (─▶ Execute_Child_Fact_Load)
+                        └─▶ OtherFacts_IncrementalLoad (─▶ Execute_Child_Fact_Load)
 ```
 
 The child pipeline chain (inside `Execute_Child_Fact_Load`) is: `GetOldWatermark → GetNewWatermark → Delete_Range_Bronze → Copy_Incremental_Append → UpdateWatermark`.
+
+**Failure paths (add to each Copy):** `Copy_* —(fail)→ Notify_Teams_OnFail_* —(success)→ Raise_Failure_*`. The `Dim` alert lives inside `Dimensions_FullLoad`; the `FactTrade` alert is top-level; the child owns its own alert (which propagates up through the Invoke). The trailing `Fail` activity is what keeps the pipeline from falsely reporting Succeeded.
 
 Three branches fan out from `Init_Watermark_Control` and run in parallel: dimensions, the FactTrade chain, and the other-facts loop. Save, then **Run**.
 

@@ -12,6 +12,9 @@ wheels/
 # Editor / IDE
 .vscode/
 
+# Learning-in-public / social drafts (moving to Obsidian vault later)
+social/
+
 # Generated dataset output (large; reproducible via data/generate_metals_warehouse.py)
 out/
 _smoke/

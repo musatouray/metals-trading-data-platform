@@ -144,6 +144,27 @@
             "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
           }
         }
+      },
+      {
+        "name": "Notify_Teams_OnFail",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Copy_Incremental_Append", "dependencyConditions": ["Failed"] }],
+        "_comment": "Teams 'Post message' to the Fabric Platform channel on copy failure. Connection/subject/message are configured in the UI; type/props here are illustrative. See docs/03 Observability.",
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Table @{pipeline().parameters.TableName} failed during incremental append", "type": "Expression" },
+          "message": { "value": "<p>Error:</p><p>@{activity('Copy_Incremental_Append').output.error.message}</p><p>Boundary limits:</p><p>Low=@{activity('GetOldWatermark').output.firstRow.OldWatermark} | High=@{activity('GetNewWatermark').output.firstRow.NewWatermark}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Teams_OnFail", "dependencyConditions": ["Succeeded"] }],
+        "description": "Re-raise after notifying, so the pipeline still reports Failed. Without this, a handled failure path makes the pipeline report Succeeded and hides the error.",
+        "typeProperties": {
+          "message": { "value": "Incremental append failed for @{pipeline().parameters.TableName}. See the Teams alert.", "type": "Expression" },
+          "errorCode": "IncrementalAppendFailed"
+        }
       }
     ]
   }
