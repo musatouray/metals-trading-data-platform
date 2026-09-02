@@ -1,13 +1,10 @@
 {
-  "_comment": "BLUEPRINT for the PARENT Fabric Data Factory pipeline 'pl_migrate_onprem'. Migrates MetalsDW from on-prem SQL Server (via the on-premises data gateway) into lh_metals bronze. Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/03-migration-datafactory-gateway.md. Pattern: dimensions = full reload (Overwrite); FactTrade = incremental Append with DynamicRange partitioned parallel copy (its own branch, since it is the 10M-row table that benefits from partitioning); the other 5 facts = incremental Append via the reusable child pipeline pl_child_incremental_fact, called per-table in a ForEach. FactTrade and the other-facts loop both depend only on Init_Watermark_Control, so they run in parallel and a FactTrade failure does not block the others. All watermark state lives in ctl.LoadWatermark in wh_metals.",
+  "_comment": "BLUEPRINT — PARENT pipeline 'pl_migrate_onprem'. Migrates MetalsDW from on-prem SQL Server (via gateway) into lh_metals bronze. The FactTrade name lives in ONE place: the variable varFactTrade, referenced by every query/param/sink/lineage (a typo can no longer silently full-reload). Flow: Init_WatermarkControl -> [Dimensions_FullLoad | FactTrade branch | OtherFacts_IncrementalLoad], all three fanning out from Init and running in parallel. FactTrade branch: Get_OldWatermark -> Get_MaxTradeKey -> Has_NewTrades (If) -> [only when new] DeleteRange_Bronze -> Copy_FactTrade (DynamicRange, append) -> Update_Watermark, with Copy failure -> Notify_Failure_FactTrade (Teams) -> Raise_Failure_FactTrade (Fail). Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/03-migration-datafactory-gateway.md.",
   "properties": {
     "parameters": {
       "DimensionTables": {
         "type": "array",
-        "defaultValue": [
-          "DimDate", "DimMetal", "DimCounterparty", "DimLocation",
-          "DimPort", "DimCurrency", "DimIncoterm", "DimTrader", "DimContract"
-        ]
+        "defaultValue": ["DimDate", "DimMetal", "DimCounterparty", "DimLocation", "DimPort", "DimCurrency", "DimIncoterm", "DimTrader", "DimContract"]
       },
       "IncrementalFacts": {
         "type": "array",
@@ -21,13 +18,13 @@
       }
     },
     "variables": {
-      "FactTradeNewWatermark": { "type": "String" }
+      "varFactTrade": { "type": "String", "defaultValue": "FactTrade" }
     },
     "activities": [
       {
-        "name": "Init_Watermark_Control",
+        "name": "Init_WatermarkControl",
         "type": "Script",
-        "description": "Create the watermark control table in wh_metals if it does not exist. One row per source table with the last-loaded key value.",
+        "description": "Create the watermark control table in wh_metals if it does not exist.",
         "typeProperties": {
           "scripts": [
             {
@@ -38,19 +35,13 @@
         },
         "linkedService": {
           "name": "wh_metals",
-          "properties": {
-            "type": "DataWarehouse",
-            "typeProperties": {
-              "artifactId": "<WH_METALS_ARTIFACT_ID>",
-              "workspaceId": "<WORKSPACE_ID>"
-            }
-          }
+          "properties": { "type": "DataWarehouse", "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" } }
         }
       },
       {
         "name": "Dimensions_FullLoad",
         "type": "ForEach",
-        "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
+        "dependsOn": [{ "activity": "Init_WatermarkControl", "dependencyConditions": ["Succeeded"] }],
         "typeProperties": {
           "items": { "value": "@pipeline().parameters.DimensionTables", "type": "Expression" },
           "isSequential": false,
@@ -59,14 +50,11 @@
             {
               "name": "Copy_Dimension",
               "type": "Copy",
-              "description": "Full reload of a small dimension table into bronze (overwrite).",
+              "description": "Full reload of a small dimension into bronze (Overwrite) + ingestion metadata.",
               "typeProperties": {
                 "source": {
                   "type": "SqlServerSource",
-                  "sqlReaderQuery": {
-                    "value": "SELECT * FROM dw.@{item()}",
-                    "type": "Expression"
-                  },
+                  "sqlReaderQuery": { "value": "SELECT * FROM dw.@{item()}", "type": "Expression" },
                   "additionalColumns": [
                     { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
                     { "name": "_source_system", "value": "OnPrem-MetalsDW" },
@@ -74,45 +62,29 @@
                     { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
                   ]
                 },
-                "sink": {
-                  "type": "LakehouseTableSink",
-                  "tableActionOption": "Overwrite"
-                },
+                "sink": { "type": "LakehouseTableSink", "tableActionOption": "Overwrite" },
                 "translator": { "type": "TabularTranslator", "typeConversion": true },
                 "enableStaging": false
               },
               "inputs": [
-                {
-                  "type": "DatasetReference",
-                  "datasetSettings": {
+                { "type": "DatasetReference", "datasetSettings": {
                     "type": "SqlServerTable",
                     "typeProperties": { "schema": "dw", "table": { "value": "@item()", "type": "Expression" } },
-                    "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
-                  }
-                }
+                    "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" } } }
               ],
               "outputs": [
-                {
-                  "type": "DatasetReference",
-                  "datasetSettings": {
+                { "type": "DatasetReference", "datasetSettings": {
                     "type": "LakehouseTable",
                     "typeProperties": { "schema": "bronze", "table": { "value": "@item()", "type": "Expression" } },
-                    "linkedService": {
-                      "name": "lh_metals",
-                      "properties": {
-                        "type": "Lakehouse",
-                        "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
-                      }
-                    }
-                  }
-                }
+                    "linkedService": { "name": "lh_metals", "properties": { "type": "Lakehouse",
+                      "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" } } } } }
               ]
             },
             {
-              "name": "Notify_Teams_OnFail_Dim",
+              "name": "Notify_Failure_Dim",
               "type": "Teams",
               "dependsOn": [{ "activity": "Copy_Dimension", "dependencyConditions": ["Failed"] }],
-              "_comment": "INSIDE the ForEach so @item() and activity('Copy_Dimension') resolve. Teams 'Post message' configured in the UI; type/props illustrative. See docs/03 Observability.",
+              "_comment": "INSIDE the ForEach so @item() and activity('Copy_Dimension') resolve. Teams 'Post message' configured in the UI.",
               "typeProperties": {
                 "connection": "<TEAMS_CONNECTION_ID>",
                 "subject": { "value": "Table @{item()} failed during full reload", "type": "Expression" },
@@ -122,8 +94,7 @@
             {
               "name": "Raise_Failure_Dim",
               "type": "Fail",
-              "dependsOn": [{ "activity": "Notify_Teams_OnFail_Dim", "dependencyConditions": ["Succeeded"] }],
-              "description": "Re-raise after notifying so the pipeline still reports Failed (a handled failure path would otherwise mark it Succeeded).",
+              "dependsOn": [{ "activity": "Notify_Failure_Dim", "dependencyConditions": ["Succeeded"] }],
               "typeProperties": {
                 "message": { "value": "Full reload failed for dimension @{item()}. See the Teams alert.", "type": "Expression" },
                 "errorCode": "DimensionFullLoadFailed"
@@ -133,183 +104,154 @@
         }
       },
       {
-        "name": "Lookup_FactTrade_Watermarks",
+        "name": "Get_OldWatermark",
         "type": "Lookup",
-        "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
-        "description": "Read the last-loaded TradeKey from the control table in wh_metals (0 if never loaded).",
+        "dependsOn": [{ "activity": "Init_WatermarkControl", "dependencyConditions": ["Succeeded"] }],
+        "description": "Last-loaded TradeKey from ctl.LoadWatermark in wh_metals (0 if never loaded).",
         "typeProperties": {
           "source": {
             "type": "DataWarehouseSource",
-            "sqlReaderQuery": "SELECT CAST(ISNULL((SELECT WatermarkValue FROM ctl.LoadWatermark WHERE TableName='FactTrade'),0) AS BIGINT) AS OldWatermark"
+            "sqlReaderQuery": { "value": "SELECT CAST(ISNULL((SELECT WatermarkValue FROM ctl.LoadWatermark WHERE TableName='@{variables('varFactTrade')}'),0) AS BIGINT) AS OldWatermark", "type": "Expression" }
           },
           "firstRowOnly": true,
           "datasetSettings": {
             "type": "DataWarehouseTable",
-            "linkedService": {
-              "name": "wh_metals",
-              "properties": {
-                "type": "DataWarehouse",
-                "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
-              }
-            }
+            "linkedService": { "name": "wh_metals", "properties": { "type": "DataWarehouse",
+              "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" } } }
           }
         }
       },
       {
-        "name": "Lookup_Source_MaxTradeKey",
+        "name": "Get_MaxTradeKey",
         "type": "Lookup",
-        "dependsOn": [{ "activity": "Lookup_FactTrade_Watermarks", "dependencyConditions": ["Succeeded"] }],
+        "dependsOn": [{ "activity": "Get_OldWatermark", "dependencyConditions": ["Succeeded"] }],
+        "description": "Current max TradeKey in the source (via gateway).",
         "typeProperties": {
           "source": {
             "type": "SqlServerSource",
-            "sqlReaderQuery": "SELECT CAST(ISNULL(MAX(TradeKey),0) AS BIGINT) AS NewWatermark FROM dw.FactTrade"
+            "sqlReaderQuery": { "value": "SELECT CAST(ISNULL(MAX(TradeKey),0) AS BIGINT) AS NewWatermark FROM dw.@{variables('varFactTrade')}", "type": "Expression" }
           },
           "firstRowOnly": true,
-          "datasetSettings": {
-            "type": "SqlServerTable",
-            "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
-          }
+          "datasetSettings": { "type": "SqlServerTable", "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" } }
         }
       },
       {
-        "name": "Delete_Range_Bronze_FactTrade",
-        "type": "TridentNotebook",
-        "dependsOn": [{ "activity": "Lookup_Source_MaxTradeKey", "dependencyConditions": ["Succeeded"] }],
-        "description": "Idempotency: delete the (old, new] TradeKey range from bronze.FactTrade before the partitioned append, so a mid-transfer failure can be retried without duplicates. No-op on first load.",
+        "name": "Has_NewTrades",
+        "type": "IfCondition",
+        "dependsOn": [{ "activity": "Get_MaxTradeKey", "dependencyConditions": ["Succeeded"] }],
+        "description": "Optimization: only delete/copy/update when there are new trades. Skips the Spark cold-start and the partitioned copy on idle runs.",
         "typeProperties": {
-          "notebookId": "<NB_BRONZE_DELETE_RANGE_ID>",
-          "workspaceId": "<WORKSPACE_ID>",
-          "parameters": {
-            "table_name": { "value": "FactTrade", "type": "string" },
-            "key_column": { "value": "TradeKey", "type": "string" },
-            "low": { "value": { "value": "@activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark", "type": "Expression" }, "type": "int" },
-            "high": { "value": { "value": "@activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark", "type": "Expression" }, "type": "int" }
-          }
-        }
-      },
-      {
-        "name": "Copy_FactTrade_Incremental",
-        "type": "Copy",
-        "dependsOn": [{ "activity": "Delete_Range_Bronze_FactTrade", "dependencyConditions": ["Succeeded"] }],
-        "description": "Incremental copy of new trades (OldWatermark < TradeKey <= NewWatermark). DynamicRange partitioning parallelizes the read of the large fact across the gateway. Preceded by Delete_Range_Bronze_FactTrade for retry-safety.",
-        "typeProperties": {
-          "source": {
-            "type": "SqlServerSource",
-            "sqlReaderQuery": {
-              "value": "SELECT * FROM dw.FactTrade WHERE TradeKey > @{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark} AND ?DfDynamicRangePartitionCondition",
-              "type": "Expression"
-            },
-            "additionalColumns": [
-              { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
-              { "name": "_source_system", "value": "OnPrem-MetalsDW" },
-              { "name": "_source_table", "value": "FactTrade" },
-              { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
-            ],
-            "partitionOption": "DynamicRange",
-            "partitionSettings": {
-              "partitionColumnName": "TradeKey",
-              "partitionUpperBound": { "value": "@{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}", "type": "Expression" },
-              "partitionLowerBound": { "value": "@{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark}", "type": "Expression" }
-            }
-          },
-          "sink": {
-            "type": "LakehouseTableSink",
-            "tableActionOption": "Append"
-          },
-          "translator": { "type": "TabularTranslator", "typeConversion": true },
-          "parallelCopies": 8,
-          "enableStaging": false
-        },
-        "inputs": [
-          {
-            "type": "DatasetReference",
-            "datasetSettings": {
-              "type": "SqlServerTable",
-              "typeProperties": { "schema": "dw", "table": "FactTrade" },
-              "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
-            }
-          }
-        ],
-        "outputs": [
-          {
-            "type": "DatasetReference",
-            "datasetSettings": {
-              "type": "LakehouseTable",
-              "typeProperties": { "schema": "bronze", "table": "FactTrade" },
-              "linkedService": {
-                "name": "lh_metals",
-                "properties": {
-                  "type": "Lakehouse",
-                  "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
+          "expression": { "value": "@greater(int(activity('Get_MaxTradeKey').output.firstRow.NewWatermark), int(activity('Get_OldWatermark').output.firstRow.OldWatermark))", "type": "Expression" },
+          "ifTrueActivities": [
+            {
+              "name": "DeleteRange_Bronze",
+              "type": "TridentNotebook",
+              "description": "Idempotency: delete the (old, new] TradeKey range from bronze.FactTrade before the partitioned append.",
+              "typeProperties": {
+                "notebookId": "<NB_BRONZE_DELETE_RANGE_ID>",
+                "workspaceId": "<WORKSPACE_ID>",
+                "parameters": {
+                  "table_name": { "value": { "value": "@variables('varFactTrade')", "type": "Expression" }, "type": "string" },
+                  "key_column": { "value": "TradeKey", "type": "string" },
+                  "low": { "value": { "value": "@activity('Get_OldWatermark').output.firstRow.OldWatermark", "type": "Expression" }, "type": "int" },
+                  "high": { "value": { "value": "@activity('Get_MaxTradeKey').output.firstRow.NewWatermark", "type": "Expression" }, "type": "int" }
                 }
               }
-            }
-          }
-        ]
-      },
-      {
-        "name": "Notify_Teams_OnFail_FactTrade",
-        "type": "Teams",
-        "dependsOn": [{ "activity": "Copy_FactTrade_Incremental", "dependencyConditions": ["Failed"] }],
-        "_comment": "Top-level activity — the referenced activities are all in the parent scope. Teams 'Post message' configured in the UI; type/props illustrative. See docs/03 Observability.",
-        "typeProperties": {
-          "connection": "<TEAMS_CONNECTION_ID>",
-          "subject": { "value": "Table FactTrade failed during incremental append", "type": "Expression" },
-          "message": { "value": "<p>Error:</p><p>@{activity('Copy_FactTrade_Incremental').output.error.message}</p><p>Boundary limits:</p><p>Low=@{activity('Lookup_FactTrade_Watermarks').output.firstRow.OldWatermark} | High=@{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
-        }
-      },
-      {
-        "name": "Raise_Failure_FactTrade",
-        "type": "Fail",
-        "dependsOn": [{ "activity": "Notify_Teams_OnFail_FactTrade", "dependencyConditions": ["Succeeded"] }],
-        "description": "Re-raise after notifying so the pipeline still reports Failed.",
-        "typeProperties": {
-          "message": { "value": "Incremental append failed for FactTrade. See the Teams alert.", "type": "Expression" },
-          "errorCode": "FactTradeIncrementalFailed"
-        }
-      },
-      {
-        "name": "Update_FactTrade_Watermark",
-        "type": "Script",
-        "dependsOn": [{ "activity": "Copy_FactTrade_Incremental", "dependencyConditions": ["Succeeded"] }],
-        "typeProperties": {
-          "scripts": [
+            },
             {
-              "type": "NonQuery",
-              "text": {
-                "value": "DELETE FROM ctl.LoadWatermark WHERE TableName='FactTrade';\nINSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc) VALUES ('FactTrade', @{activity('Lookup_Source_MaxTradeKey').output.firstRow.NewWatermark}, SYSUTCDATETIME());",
-                "type": "Expression"
+              "name": "Copy_FactTrade",
+              "type": "Copy",
+              "dependsOn": [{ "activity": "DeleteRange_Bronze", "dependencyConditions": ["Succeeded"] }],
+              "description": "Incremental copy of new trades. DynamicRange partitioning parallelizes the 10M-row read across the gateway.",
+              "typeProperties": {
+                "source": {
+                  "type": "SqlServerSource",
+                  "sqlReaderQuery": { "value": "SELECT * FROM dw.@{variables('varFactTrade')} WHERE TradeKey > @{activity('Get_OldWatermark').output.firstRow.OldWatermark} AND TradeKey <= @{activity('Get_MaxTradeKey').output.firstRow.NewWatermark} AND ?DfDynamicRangePartitionCondition", "type": "Expression" },
+                  "additionalColumns": [
+                    { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
+                    { "name": "_source_system", "value": "OnPrem-MetalsDW" },
+                    { "name": "_source_table", "value": { "value": "@variables('varFactTrade')", "type": "Expression" } },
+                    { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
+                  ],
+                  "partitionOption": "DynamicRange",
+                  "partitionSettings": {
+                    "partitionColumnName": "TradeKey",
+                    "partitionLowerBound": { "value": "@{activity('Get_OldWatermark').output.firstRow.OldWatermark}", "type": "Expression" },
+                    "partitionUpperBound": { "value": "@{activity('Get_MaxTradeKey').output.firstRow.NewWatermark}", "type": "Expression" }
+                  }
+                },
+                "sink": { "type": "LakehouseTableSink", "tableActionOption": "Append" },
+                "translator": { "type": "TabularTranslator", "typeConversion": true },
+                "parallelCopies": 8,
+                "enableStaging": false
+              },
+              "inputs": [
+                { "type": "DatasetReference", "datasetSettings": {
+                    "type": "SqlServerTable",
+                    "typeProperties": { "schema": "dw", "table": { "value": "@variables('varFactTrade')", "type": "Expression" } },
+                    "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" } } }
+              ],
+              "outputs": [
+                { "type": "DatasetReference", "datasetSettings": {
+                    "type": "LakehouseTable",
+                    "typeProperties": { "schema": "bronze", "table": { "value": "@variables('varFactTrade')", "type": "Expression" } },
+                    "linkedService": { "name": "lh_metals", "properties": { "type": "Lakehouse",
+                      "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" } } } } }
+              ]
+            },
+            {
+              "name": "Update_Watermark",
+              "type": "Script",
+              "dependsOn": [{ "activity": "Copy_FactTrade", "dependencyConditions": ["Succeeded"] }],
+              "description": "Advance the FactTrade watermark after a successful copy.",
+              "typeProperties": {
+                "scripts": [
+                  { "type": "NonQuery", "text": { "value": "DELETE FROM ctl.LoadWatermark WHERE TableName='@{variables('varFactTrade')}';\nINSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc) VALUES ('@{variables('varFactTrade')}', @{activity('Get_MaxTradeKey').output.firstRow.NewWatermark}, SYSUTCDATETIME());", "type": "Expression" } }
+                ]
+              },
+              "linkedService": { "name": "wh_metals", "properties": { "type": "DataWarehouse",
+                "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" } } }
+            },
+            {
+              "name": "Notify_Failure_FactTrade",
+              "type": "Teams",
+              "dependsOn": [{ "activity": "Copy_FactTrade", "dependencyConditions": ["Failed"] }],
+              "_comment": "Teams 'Post message' on FactTrade copy failure. Configured in the UI.",
+              "typeProperties": {
+                "connection": "<TEAMS_CONNECTION_ID>",
+                "subject": { "value": "Table @{variables('varFactTrade')} failed during incremental append", "type": "Expression" },
+                "message": { "value": "<p>Error:</p><p>@{activity('Copy_FactTrade').output.error.message}</p><p>Boundary limits:</p><p>Low=@{activity('Get_OldWatermark').output.firstRow.OldWatermark} | High=@{activity('Get_MaxTradeKey').output.firstRow.NewWatermark}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+              }
+            },
+            {
+              "name": "Raise_Failure_FactTrade",
+              "type": "Fail",
+              "dependsOn": [{ "activity": "Notify_Failure_FactTrade", "dependencyConditions": ["Succeeded"] }],
+              "typeProperties": {
+                "message": { "value": "Incremental append failed for @{variables('varFactTrade')}. See the Teams alert.", "type": "Expression" },
+                "errorCode": "FactTradeIncrementalFailed"
               }
             }
-          ]
-        },
-        "linkedService": {
-          "name": "wh_metals",
-          "properties": {
-            "type": "DataWarehouse",
-            "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
-          }
+          ],
+          "ifFalseActivities": []
         }
       },
       {
         "name": "OtherFacts_IncrementalLoad",
         "type": "ForEach",
-        "dependsOn": [{ "activity": "Init_Watermark_Control", "dependencyConditions": ["Succeeded"] }],
-        "description": "Metadata-driven incremental load of the remaining facts. Depends only on Init_Watermark_Control (NOT on FactTrade) so a FactTrade failure does not block these independent tables. Each iteration calls the reusable child pipeline pl_child_incremental_fact, which does the per-table watermark lookup, delta Append, and watermark update.",
+        "dependsOn": [{ "activity": "Init_WatermarkControl", "dependencyConditions": ["Succeeded"] }],
+        "description": "Metadata-driven: invoke the reusable child once per fact. Depends only on Init (not FactTrade), so a FactTrade failure can't block these.",
         "typeProperties": {
           "items": { "value": "@pipeline().parameters.IncrementalFacts", "type": "Expression" },
           "isSequential": false,
           "batchCount": 3,
           "activities": [
             {
-              "name": "Execute_Child_Fact_Load",
-              "type": "ExecutePipeline",
-              "description": "Run the incremental loader for one fact table.",
+              "name": "Invoke_ChildPipeline",
+              "type": "InvokePipeline",
+              "_comment": "Invoke Pipeline activity — has its OWN OAuth connection (see docs/03 troubleshooting: DMTS_OAuthTokenRefreshFailedError). Calls pl_child_incremental_fact per fact.",
               "typeProperties": {
-                "pipeline": {
-                  "referenceName": "pl_child_incremental_fact",
-                  "type": "PipelineReference"
-                },
+                "pipeline": { "referenceName": "pl_child_incremental_fact", "type": "PipelineReference" },
                 "waitOnCompletion": true,
                 "parameters": {
                   "TableName": { "value": "@item().table", "type": "Expression" },

@@ -1,5 +1,5 @@
 {
-  "_comment": "BLUEPRINT for child pipeline 'pl_child_incremental_fact'. Metadata-driven incremental loader for ONE fact table, called once per fact by the parent pl_migrate_onprem via Execute Pipeline. Parameters: TableName, WatermarkColumn. Reads the last-loaded key from ctl.LoadWatermark (in wh_metals), the current max key from the on-prem source (via gateway), copies only the delta (Append), then advances the watermark. Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/03-migration-datafactory-gateway.md.",
+  "_comment": "BLUEPRINT — child pipeline 'pl_child_incremental_fact'. Metadata-driven incremental loader for ONE fact table, invoked once per fact by the parent. Parameters TableName + WatermarkColumn are the single source of truth (used in every query, the delete-range, the sink, and lineage). Flow: Get_OldWatermark (wh_metals) -> Get_NewWatermark (source via gateway) -> Has_NewRows (If) -> [only when new rows] DeleteRange_Bronze -> Copy_FactsIncrementally (append) -> Update_Watermark, with Copy failure -> Notify_Failure (Teams) -> Raise_Failure (Fail). Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/03-migration-datafactory-gateway.md.",
   "properties": {
     "parameters": {
       "TableName": { "type": "string" },
@@ -7,9 +7,9 @@
     },
     "activities": [
       {
-        "name": "GetOldWatermark",
+        "name": "Get_OldWatermark",
         "type": "Lookup",
-        "description": "Last-loaded key for this table, from the control table in wh_metals (0 if never loaded).",
+        "description": "Last-loaded key for this table, from ctl.LoadWatermark in wh_metals (0 if never loaded).",
         "typeProperties": {
           "source": {
             "type": "DataWarehouseSource",
@@ -32,9 +32,9 @@
         }
       },
       {
-        "name": "GetNewWatermark",
+        "name": "Get_NewWatermark",
         "type": "Lookup",
-        "dependsOn": [{ "activity": "GetOldWatermark", "dependencyConditions": ["Succeeded"] }],
+        "dependsOn": [{ "activity": "Get_OldWatermark", "dependencyConditions": ["Succeeded"] }],
         "description": "Current max key in the on-prem source (via gateway) — the upper bound for this run.",
         "typeProperties": {
           "source": {
@@ -52,118 +52,128 @@
         }
       },
       {
-        "name": "Delete_Range_Bronze",
-        "type": "TridentNotebook",
-        "dependsOn": [{ "activity": "GetNewWatermark", "dependencyConditions": ["Succeeded"] }],
-        "description": "Idempotency: delete the (old, new] key range from bronze.<table> before the append, so a mid-transfer Copy failure can be retried without duplicating rows. No-op on first load or empty range.",
+        "name": "Has_NewRows",
+        "type": "IfCondition",
+        "dependsOn": [{ "activity": "Get_NewWatermark", "dependencyConditions": ["Succeeded"] }],
+        "description": "Optimization: only do the delete/copy/update work when there are actually new rows. Skips the Spark cold-start and copy on idle runs.",
         "typeProperties": {
-          "notebookId": "<NB_BRONZE_DELETE_RANGE_ID>",
-          "workspaceId": "<WORKSPACE_ID>",
-          "parameters": {
-            "table_name": { "value": { "value": "@pipeline().parameters.TableName", "type": "Expression" }, "type": "string" },
-            "key_column": { "value": { "value": "@pipeline().parameters.WatermarkColumn", "type": "Expression" }, "type": "string" },
-            "low": { "value": { "value": "@activity('GetOldWatermark').output.firstRow.OldWatermark", "type": "Expression" }, "type": "int" },
-            "high": { "value": { "value": "@activity('GetNewWatermark').output.firstRow.NewWatermark", "type": "Expression" }, "type": "int" }
-          }
-        }
-      },
-      {
-        "name": "Copy_Incremental_Append",
-        "type": "Copy",
-        "dependsOn": [{ "activity": "Delete_Range_Bronze", "dependencyConditions": ["Succeeded"] }],
-        "description": "Append only rows where OldWatermark < key <= NewWatermark. The preceding Delete_Range_Bronze makes this retry-safe. Skips entirely when there is nothing new (New <= Old yields an empty, harmless range).",
-        "typeProperties": {
-          "source": {
-            "type": "SqlServerSource",
-            "sqlReaderQuery": {
-              "value": "SELECT * FROM dw.@{pipeline().parameters.TableName} WHERE @{pipeline().parameters.WatermarkColumn} > @{activity('GetOldWatermark').output.firstRow.OldWatermark} AND @{pipeline().parameters.WatermarkColumn} <= @{activity('GetNewWatermark').output.firstRow.NewWatermark}",
-              "type": "Expression"
-            },
-            "additionalColumns": [
-              { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
-              { "name": "_source_system", "value": "OnPrem-MetalsDW" },
-              { "name": "_source_table", "value": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
-              { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
-            ]
+          "expression": {
+            "value": "@greater(int(activity('Get_NewWatermark').output.firstRow.NewWatermark), int(activity('Get_OldWatermark').output.firstRow.OldWatermark))",
+            "type": "Expression"
           },
-          "sink": {
-            "type": "LakehouseTableSink",
-            "tableActionOption": "Append"
-          },
-          "translator": { "type": "TabularTranslator", "typeConversion": true },
-          "parallelCopies": 4,
-          "enableStaging": false
-        },
-        "inputs": [
-          {
-            "type": "DatasetReference",
-            "datasetSettings": {
-              "type": "SqlServerTable",
-              "typeProperties": { "schema": "dw", "table": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
-              "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
-            }
-          }
-        ],
-        "outputs": [
-          {
-            "type": "DatasetReference",
-            "datasetSettings": {
-              "type": "LakehouseTable",
-              "typeProperties": { "schema": "bronze", "table": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
-              "linkedService": {
-                "name": "lh_metals",
-                "properties": {
-                  "type": "Lakehouse",
-                  "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
+          "ifTrueActivities": [
+            {
+              "name": "DeleteRange_Bronze",
+              "type": "TridentNotebook",
+              "description": "Idempotency: delete the (old, new] key range from bronze.<table> before the append, so a mid-transfer failure retries without duplicates.",
+              "typeProperties": {
+                "notebookId": "<NB_BRONZE_DELETE_RANGE_ID>",
+                "workspaceId": "<WORKSPACE_ID>",
+                "parameters": {
+                  "table_name": { "value": { "value": "@pipeline().parameters.TableName", "type": "Expression" }, "type": "string" },
+                  "key_column": { "value": { "value": "@pipeline().parameters.WatermarkColumn", "type": "Expression" }, "type": "string" },
+                  "low": { "value": { "value": "@activity('Get_OldWatermark').output.firstRow.OldWatermark", "type": "Expression" }, "type": "int" },
+                  "high": { "value": { "value": "@activity('Get_NewWatermark').output.firstRow.NewWatermark", "type": "Expression" }, "type": "int" }
                 }
               }
-            }
-          }
-        ]
-      },
-      {
-        "name": "UpdateWatermark",
-        "type": "Script",
-        "dependsOn": [{ "activity": "Copy_Incremental_Append", "dependencyConditions": ["Succeeded"] }],
-        "description": "Advance the watermark ONLY after a successful copy (idempotent restart).",
-        "typeProperties": {
-          "scripts": [
+            },
             {
-              "type": "NonQuery",
-              "text": {
-                "value": "DELETE FROM ctl.LoadWatermark WHERE TableName='@{pipeline().parameters.TableName}';\nINSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc) VALUES ('@{pipeline().parameters.TableName}', @{activity('GetNewWatermark').output.firstRow.NewWatermark}, SYSUTCDATETIME());",
-                "type": "Expression"
+              "name": "Copy_FactsIncrementally",
+              "type": "Copy",
+              "dependsOn": [{ "activity": "DeleteRange_Bronze", "dependencyConditions": ["Succeeded"] }],
+              "description": "Append rows where OldWatermark < key <= NewWatermark. No source partitioning — the child facts are small enough for a single stream.",
+              "typeProperties": {
+                "source": {
+                  "type": "SqlServerSource",
+                  "sqlReaderQuery": {
+                    "value": "SELECT * FROM dw.@{pipeline().parameters.TableName} WHERE @{pipeline().parameters.WatermarkColumn} > @{activity('Get_OldWatermark').output.firstRow.OldWatermark} AND @{pipeline().parameters.WatermarkColumn} <= @{activity('Get_NewWatermark').output.firstRow.NewWatermark}",
+                    "type": "Expression"
+                  },
+                  "additionalColumns": [
+                    { "name": "_ingested_at_utc", "value": { "value": "@utcnow()", "type": "Expression" } },
+                    { "name": "_source_system", "value": "OnPrem-MetalsDW" },
+                    { "name": "_source_table", "value": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
+                    { "name": "_pipeline_run_id", "value": { "value": "@pipeline().RunId", "type": "Expression" } }
+                  ]
+                },
+                "sink": { "type": "LakehouseTableSink", "tableActionOption": "Append" },
+                "translator": { "type": "TabularTranslator", "typeConversion": true },
+                "enableStaging": false
+              },
+              "inputs": [
+                {
+                  "type": "DatasetReference",
+                  "datasetSettings": {
+                    "type": "SqlServerTable",
+                    "typeProperties": { "schema": "dw", "table": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
+                    "externalReferences": { "connection": "<ONPREM_SQL_GATEWAY_CONNECTION_ID>" }
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "type": "DatasetReference",
+                  "datasetSettings": {
+                    "type": "LakehouseTable",
+                    "typeProperties": { "schema": "bronze", "table": { "value": "@pipeline().parameters.TableName", "type": "Expression" } },
+                    "linkedService": {
+                      "name": "lh_metals",
+                      "properties": {
+                        "type": "Lakehouse",
+                        "typeProperties": { "artifactId": "<LH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>", "rootFolder": "Tables" }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "name": "Update_Watermark",
+              "type": "Script",
+              "dependsOn": [{ "activity": "Copy_FactsIncrementally", "dependencyConditions": ["Succeeded"] }],
+              "description": "Advance the watermark ONLY after a successful copy.",
+              "typeProperties": {
+                "scripts": [
+                  {
+                    "type": "NonQuery",
+                    "text": {
+                      "value": "DELETE FROM ctl.LoadWatermark WHERE TableName='@{pipeline().parameters.TableName}';\nINSERT INTO ctl.LoadWatermark (TableName, WatermarkValue, LoadedAtUtc) VALUES ('@{pipeline().parameters.TableName}', @{activity('Get_NewWatermark').output.firstRow.NewWatermark}, SYSUTCDATETIME());",
+                      "type": "Expression"
+                    }
+                  }
+                ]
+              },
+              "linkedService": {
+                "name": "wh_metals",
+                "properties": {
+                  "type": "DataWarehouse",
+                  "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
+                }
+              }
+            },
+            {
+              "name": "Notify_Failure",
+              "type": "Teams",
+              "dependsOn": [{ "activity": "Copy_FactsIncrementally", "dependencyConditions": ["Failed"] }],
+              "_comment": "Teams 'Post message' on copy failure. Connection/subject/message configured in the UI; type/props illustrative. See docs/03 Observability.",
+              "typeProperties": {
+                "connection": "<TEAMS_CONNECTION_ID>",
+                "subject": { "value": "Table @{pipeline().parameters.TableName} failed during incremental append", "type": "Expression" },
+                "message": { "value": "<p>Error:</p><p>@{activity('Copy_FactsIncrementally').output.error.message}</p><p>Boundary limits:</p><p>Low=@{activity('Get_OldWatermark').output.firstRow.OldWatermark} | High=@{activity('Get_NewWatermark').output.firstRow.NewWatermark}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+              }
+            },
+            {
+              "name": "Raise_Failure",
+              "type": "Fail",
+              "dependsOn": [{ "activity": "Notify_Failure", "dependencyConditions": ["Succeeded"] }],
+              "description": "Re-raise after alerting so the pipeline reports Failed (a handled failure path would otherwise mark it Succeeded).",
+              "typeProperties": {
+                "message": { "value": "Incremental append failed for @{pipeline().parameters.TableName}. See the Teams alert.", "type": "Expression" },
+                "errorCode": "IncrementalAppendFailed"
               }
             }
-          ]
-        },
-        "linkedService": {
-          "name": "wh_metals",
-          "properties": {
-            "type": "DataWarehouse",
-            "typeProperties": { "artifactId": "<WH_METALS_ARTIFACT_ID>", "workspaceId": "<WORKSPACE_ID>" }
-          }
-        }
-      },
-      {
-        "name": "Notify_Teams_OnFail",
-        "type": "Teams",
-        "dependsOn": [{ "activity": "Copy_Incremental_Append", "dependencyConditions": ["Failed"] }],
-        "_comment": "Teams 'Post message' to the Fabric Platform channel on copy failure. Connection/subject/message are configured in the UI; type/props here are illustrative. See docs/03 Observability.",
-        "typeProperties": {
-          "connection": "<TEAMS_CONNECTION_ID>",
-          "subject": { "value": "Table @{pipeline().parameters.TableName} failed during incremental append", "type": "Expression" },
-          "message": { "value": "<p>Error:</p><p>@{activity('Copy_Incremental_Append').output.error.message}</p><p>Boundary limits:</p><p>Low=@{activity('GetOldWatermark').output.firstRow.OldWatermark} | High=@{activity('GetNewWatermark').output.firstRow.NewWatermark}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
-        }
-      },
-      {
-        "name": "Raise_Failure",
-        "type": "Fail",
-        "dependsOn": [{ "activity": "Notify_Teams_OnFail", "dependencyConditions": ["Succeeded"] }],
-        "description": "Re-raise after notifying, so the pipeline still reports Failed. Without this, a handled failure path makes the pipeline report Succeeded and hides the error.",
-        "typeProperties": {
-          "message": { "value": "Incremental append failed for @{pipeline().parameters.TableName}. See the Teams alert.", "type": "Expression" },
-          "errorCode": "IncrementalAppendFailed"
+          ],
+          "ifFalseActivities": []
         }
       }
     ]
