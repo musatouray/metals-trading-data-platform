@@ -4,4 +4,7 @@ version = "0.1.0"
 description = "Migrate an on-prem SQL metals-trading warehouse to a Microsoft Fabric Lakehouse with end-to-end analytics."
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "faker>=40.37.0",
+    "numpy>=2.5.2",
+]

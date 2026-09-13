@@ -15,6 +15,9 @@ wheels/
 # Learning-in-public / social drafts (moving to Obsidian vault later)
 social/
 
+# Interview prep (temporary, remove after the interview)
+interview/
+
 # Generated dataset output (large; reproducible via data/generate_metals_warehouse.py)
 out/
 _smoke/

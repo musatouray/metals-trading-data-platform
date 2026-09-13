@@ -38,7 +38,7 @@ fab ls .capacities
 
 # EDIT THIS: set to the capacity name printed above (e.g. "Trial-20250101...").
 # Use "none" to create on shared capacity (then assign later).
-$CapacityName = Read-Host "Enter the capacity name to use for $WorkspaceName"
+$CapacityName = Read-Host "Enter capacity name"
 
 # --- 2. Create the workspace ---------------------------------------------------------
 if ((fab exists "$WorkspaceName.Workspace") -match "true") {
