@@ -1,0 +1,103 @@
+{
+  "_comment": "BLUEPRINT — recurring/scheduled medallion orchestrator 'pl_medallion_recurring'. Runs the full incremental chain every schedule: Invoke_Migration (pl_migrate_onprem loads Bronze incrementally) -> Silver_Incremental (nb_silver_incremental_cdf, run_mode=incremental: MERGE new Bronze commits into Silver) -> Silver_Quality (nb_silver_quality: raises on critical DQ failure). Each step has a Teams+Fail failure handler (per-step, suffixed by name — ADF ANDs multiple dependsOn conditions, so OR-of-failures needs one handler per activity). Does NOT run the overwrite baseline — that's pl_medallion_bootstrap. Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/06-orchestration-pipeline.md.",
+  "properties": {
+    "activities": [
+      {
+        "name": "Invoke_Migration",
+        "type": "InvokePipeline",
+        "_comment": "Load Bronze incrementally by reusing guide 03's pipeline. Invoke Pipeline has its OWN OAuth connection (see docs/03 troubleshooting: DMTS_OAuthTokenRefreshFailedError) — prefer a Workspace Identity / SPN for unattended scheduled runs.",
+        "typeProperties": {
+          "pipeline": { "referenceName": "pl_migrate_onprem", "type": "PipelineReference" },
+          "waitOnCompletion": true,
+          "parameters": {}
+        }
+      },
+      {
+        "name": "Silver_Incremental",
+        "type": "TridentNotebook",
+        "dependsOn": [{ "activity": "Invoke_Migration", "dependencyConditions": ["Succeeded"] }],
+        "description": "Incremental Bronze -> Silver via Delta Change Data Feed. run_mode=incremental reads only new Bronze commits and MERGEs on the business key (idempotent).",
+        "typeProperties": {
+          "notebookId": "<NB_SILVER_INCREMENTAL_CDF_ID>",
+          "workspaceId": "<WORKSPACE_ID>",
+          "parameters": {
+            "run_mode": { "value": "incremental", "type": "string" }
+          }
+        }
+      },
+      {
+        "name": "Silver_Quality",
+        "type": "TridentNotebook",
+        "dependsOn": [{ "activity": "Silver_Incremental", "dependencyConditions": ["Succeeded"] }],
+        "description": "Data-quality gate. Writes silver.dq_results and RAISES on critical failure, which fails this activity and therefore the pipeline.",
+        "typeProperties": {
+          "notebookId": "<NB_SILVER_QUALITY_ID>",
+          "workspaceId": "<WORKSPACE_ID>"
+        }
+      },
+
+      {
+        "name": "Notify_Failure_Migration",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Invoke_Migration", "dependencyConditions": ["Failed"] }],
+        "_comment": "Teams 'Post message' on migration failure. Connection/subject/message set in the UI; props illustrative.",
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Medallion recurring: Bronze migration failed", "type": "Expression" },
+          "message": { "value": "<p>Error:</p><p>@{activity('Invoke_Migration').output.error.message}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure_Migration",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Failure_Migration", "dependencyConditions": ["Succeeded"] }],
+        "description": "Re-raise after alerting so the pipeline reports Failed (a handled failure path would otherwise mark it Succeeded).",
+        "typeProperties": {
+          "message": "Bronze migration failed. See the Teams alert.",
+          "errorCode": "MigrationFailed"
+        }
+      },
+
+      {
+        "name": "Notify_Failure_Silver",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Silver_Incremental", "dependencyConditions": ["Failed"] }],
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Medallion recurring: Silver incremental failed", "type": "Expression" },
+          "message": { "value": "<p>Error:</p><p>@{activity('Silver_Incremental').output.error.message}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure_Silver",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Failure_Silver", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "message": "Silver incremental (CDF) failed. See the Teams alert.",
+          "errorCode": "SilverIncrementalFailed"
+        }
+      },
+
+      {
+        "name": "Notify_Failure_Quality",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Silver_Quality", "dependencyConditions": ["Failed"] }],
+        "_comment": "Fires on a CRITICAL DQ failure (the notebook raised) — the most important alert: bad data reached Silver.",
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Medallion recurring: Silver DATA QUALITY check failed", "type": "Expression" },
+          "message": { "value": "<p>A critical data-quality check failed — see silver.dq_results.</p><p>Error:</p><p>@{activity('Silver_Quality').output.error.message}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure_Quality",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Failure_Quality", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "message": "Critical data-quality check failed. See silver.dq_results and the Teams alert.",
+          "errorCode": "DataQualityFailed"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "_comment": "BLUEPRINT — one-time / on-demand medallion bootstrap 'pl_medallion_bootstrap'. Rebuilds Silver from scratch and re-arms incremental CDF, in the correct order: Silver_Baseline (nb_bronze_to_silver, mode=overwrite full rebuild) -> Seed_CDF_Watermarks (nb_silver_incremental_cdf, run_mode=seed: enable CDF + stamp current Bronze versions) -> Silver_Quality. The baseline->seed order is the whole point: seeding stamps 'now' so the next incremental run doesn't re-process rows the baseline already loaded. Assumes Bronze is already populated (run pl_migrate_onprem, or pl_medallion_recurring, first). MANUAL trigger (no schedule). Each step has a Teams+Fail handler. Placeholders in <ANGLE_BRACKETS> are tenant-specific. See docs/06-orchestration-pipeline.md.",
+  "properties": {
+    "activities": [
+      {
+        "name": "Silver_Baseline",
+        "type": "TridentNotebook",
+        "description": "Full rebuild: nb_bronze_to_silver overwrites every Silver table from the current Bronze snapshot. Idempotent (overwrite) — safe to re-run.",
+        "typeProperties": {
+          "notebookId": "<NB_BRONZE_TO_SILVER_ID>",
+          "workspaceId": "<WORKSPACE_ID>"
+        }
+      },
+      {
+        "name": "Seed_CDF_Watermarks",
+        "type": "TridentNotebook",
+        "dependsOn": [{ "activity": "Silver_Baseline", "dependencyConditions": ["Succeeded"] }],
+        "description": "run_mode=seed -> one_time_setup(): enables CDF on the Bronze facts and records their CURRENT versions in silver.cdf_control. MUST run after the baseline so incremental starts from 'now', not from row zero.",
+        "typeProperties": {
+          "notebookId": "<NB_SILVER_INCREMENTAL_CDF_ID>",
+          "workspaceId": "<WORKSPACE_ID>",
+          "parameters": {
+            "run_mode": { "value": "seed", "type": "string" }
+          }
+        }
+      },
+      {
+        "name": "Silver_Quality",
+        "type": "TridentNotebook",
+        "dependsOn": [{ "activity": "Seed_CDF_Watermarks", "dependencyConditions": ["Succeeded"] }],
+        "description": "Validate the freshly rebuilt Silver. Writes silver.dq_results and RAISES on critical failure.",
+        "typeProperties": {
+          "notebookId": "<NB_SILVER_QUALITY_ID>",
+          "workspaceId": "<WORKSPACE_ID>"
+        }
+      },
+
+      {
+        "name": "Notify_Failure_Baseline",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Silver_Baseline", "dependencyConditions": ["Failed"] }],
+        "_comment": "Teams 'Post message' on baseline failure. Connection/subject/message set in the UI; props illustrative.",
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Medallion bootstrap: Silver baseline rebuild failed", "type": "Expression" },
+          "message": { "value": "<p>Error:</p><p>@{activity('Silver_Baseline').output.error.message}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure_Baseline",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Failure_Baseline", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "message": "Silver baseline rebuild failed. See the Teams alert.",
+          "errorCode": "SilverBaselineFailed"
+        }
+      },
+
+      {
+        "name": "Notify_Failure_Seed",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Seed_CDF_Watermarks", "dependencyConditions": ["Failed"] }],
+        "_comment": "If seeding fails after a successful baseline, Silver is correct but CDF is NOT armed — re-run this pipeline (idempotent) before scheduling the recurring one.",
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Medallion bootstrap: CDF seed failed", "type": "Expression" },
+          "message": { "value": "<p>Baseline succeeded but CDF seeding failed — incremental is NOT armed.</p><p>Error:</p><p>@{activity('Seed_CDF_Watermarks').output.error.message}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure_Seed",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Failure_Seed", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "message": "CDF seeding failed after baseline. Incremental is not armed — re-run bootstrap.",
+          "errorCode": "CdfSeedFailed"
+        }
+      },
+
+      {
+        "name": "Notify_Failure_Quality",
+        "type": "Teams",
+        "dependsOn": [{ "activity": "Silver_Quality", "dependencyConditions": ["Failed"] }],
+        "typeProperties": {
+          "connection": "<TEAMS_CONNECTION_ID>",
+          "subject": { "value": "Medallion bootstrap: Silver DATA QUALITY check failed", "type": "Expression" },
+          "message": { "value": "<p>A critical data-quality check failed on the rebuilt Silver — see silver.dq_results.</p><p>Error:</p><p>@{activity('Silver_Quality').output.error.message}</p><p>Pipeline: @{pipeline().Pipeline} | Run: @{pipeline().RunId} | @{utcnow()}</p>", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Raise_Failure_Quality",
+        "type": "Fail",
+        "dependsOn": [{ "activity": "Notify_Failure_Quality", "dependencyConditions": ["Succeeded"] }],
+        "typeProperties": {
+          "message": "Critical data-quality check failed on rebuilt Silver. See silver.dq_results and the Teams alert.",
+          "errorCode": "DataQualityFailed"
+        }
+      }
+    ]
+  }
+}
